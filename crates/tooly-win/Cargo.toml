@@ -1,0 +1,26 @@
+[package]
+name = "tooly-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+encoding_rs.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tooly-core = { path = "../tooly-core" }
+walkdir.workspace = true
+windows.workspace = true
+wmi.workspace = true
+zeroize.workspace = true
+zip.workspace = true

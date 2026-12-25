@@ -1,0 +1,12 @@
+pub mod atomic_registry;
+pub mod elevation_guard;
+pub mod process_lock_guard;
+pub mod resource_guard;
+
+pub use atomic_registry::AtomicRegistryService;
+pub use elevation_guard::ElevationGuard;
+pub use process_lock_guard::{
+    DEFAULT_GRACEFUL_TIMEOUT, OFFICE_CORE_PROCESSES, ProcessLockGuard, ProcessRestartGuard,
+    SPOOLER_PROCESSES,
+};
+pub use resource_guard::{DEFAULT_HEADROOM_MULTIPLIER, ResourceGuard};

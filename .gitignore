@@ -1,0 +1,51 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+*.dSYM/
+
+# Packaging and binary distribution artifacts
+/dist/
+/out/
+/artifacts/
+*.exe
+*.msi
+*.zip
+*.7z
+*.tar.gz
+
+# Runtime logs, registry snapshots, backups, and diagnostics
+/Logs/
+/Backups/
+/TestResults/
+*.log
+*.tmp
+*.bak
+*.reg
+*.dmp
+*.sha256
+CleanupManifest_*.json
+tooly_Backup_Manifest.json
+
+# Local environment overrides and exported credentials/certificates
+.env
+.env.*
+*.pfx
+*.p12
+*.cer
+*.key
+*.pem
+
+# IDE, editor, and OS metadata
+.vscode/
+.idea/
+.vs/
+*.suo
+*.user
+*.swp
+*.swo
+*~
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store

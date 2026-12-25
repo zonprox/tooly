@@ -1,0 +1,29 @@
+[package]
+name = "tooly-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "tooly"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+gpui-kit.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tooly-core = { path = "../tooly-core" }
+tooly-win = { path = "../tooly-win" }
+windows.workspace = true
+zeroize.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
