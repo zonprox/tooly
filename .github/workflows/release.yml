@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override for dry-run build (defaults to Cargo.toml version)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  verify:
+    name: Pre-Release Verification Gate
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to read workspace version from Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+          $isTag = "${{ github.ref_type }}" -eq "tag"
+          if ($isTag) {
+            $tagName = "${{ github.ref_name }}"
+            $tagVer = $tagName.TrimStart("v")
+            $tagBase = ($tagVer -split "-")[0]
+            if ($tagBase -ne $cargoVer) {
+              throw "Tag '$tagName' (base $tagBase) does not match Cargo.toml workspace version '$cargoVer'."
+            }
+            $ver = $tagVer
+            $isPre = $tagVer.Contains("-")
+          } else {
+            $inputVer = "${{ inputs.version }}".Trim().TrimStart("v")
+            $ver = if ([string]::IsNullOrWhiteSpace($inputVer)) { $cargoVer } else { $inputVer }
+            $isPre = $ver.Contains("-")
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_tag=$($isTag.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release version: $ver | is_tag=$isTag | is_prerelease=$isPre"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-ci
+
+      - name: Verify formatting, clippy, and test suites
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo test -p tooly-tests --test live_windows_sandbox --locked -- --ignored --test-threads=1
+
+  build-and-release:
+    name: Build Portable ZIP, Windows Installer & Publish Release
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Restore Cargo release cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+
+      - name: Build manifest-stamped binary, portable ZIP, Windows Setup EXE & SHA256SUMS
+        shell: pwsh
+        run: |
+          .\scripts\package-and-upload.ps1 `
+            -SkipUpload `
+            -ReleaseLayout `
+            -BuildInstaller `
+            -GenerateChecksums `
+            -OutputDir "dist" `
+            -Version "${{ needs.verify.outputs.version }}"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: tooly-v${{ needs.verify.outputs.version }}-windows-x86_64
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Generate SLSA build provenance attestation
+        if: needs.verify.outputs.is_tag == 'true'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64-portable.zip
+            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64-setup.exe
+            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64.exe
+
+      - name: Build Release Notes appendix with SHA-256 checksums
+        if: needs.verify.outputs.is_tag == 'true'
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.verify.outputs.version }}"
+          $sums = (Get-Content -LiteralPath "dist\SHA256SUMS.txt" -Raw).Trim()
+          $bt = [char]96
+          $fence = "$bt$bt$bt"
+          $lines = @(
+            "## Downloads (Windows 10/11 x64)",
+            "",
+            "- **Installer (Recommended)**: ${bt}tooly-v$ver-x86_64-setup.exe${bt} - Inno Setup x64 installer with Start Menu / optional Desktop shortcut and UAC manifest.",
+            "- **Portable Archive**: ${bt}tooly-v$ver-x86_64-portable.zip${bt} - Self-contained 4-entry portable archive (${bt}tooly.exe${bt}, ${bt}README.md${bt}, ${bt}Logs/${bt}, ${bt}Logs/placeholder.log${bt}).",
+            "- **Standalone Executable**: ${bt}tooly-v$ver-x86_64.exe${bt} - Single-file portable binary (manifest stamped with ${bt}requireAdministrator${bt}, ${bt}PerMonitorV2${bt}, ${bt}longPathAware${bt}).",
+            "",
+            "## Verification (SHA-256)",
+            "",
+            "${fence}text",
+            $sums,
+            "${fence}",
+            "",
+            "All release binaries include SLSA build provenance attestations verifiable via ${bt}gh attestation verify${bt}."
+          )
+          $body = ($lines -join "`n") + "`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText("dist\RELEASE_BODY.md", $body, $utf8NoBom)
+
+      - name: Publish GitHub Release
+        if: needs.verify.outputs.is_tag == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          name: Tooly v${{ needs.verify.outputs.version }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: dist/RELEASE_BODY.md
+          files: |
+            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64-setup.exe
+            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64-portable.zip
+            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64.exe
+            dist/SHA256SUMS.txt

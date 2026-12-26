@@ -27,7 +27,7 @@ fn walk_source_files(root: &Path, out: &mut Vec<PathBuf>) {
             let low = ext.to_ascii_lowercase();
             if matches!(
                 low.as_str(),
-                "rs" | "toml" | "md" | "manifest" | "ps1" | "sh"
+                "rs" | "toml" | "md" | "manifest" | "ps1" | "sh" | "yml" | "yaml" | "iss"
             ) {
                 out.push(path);
             }

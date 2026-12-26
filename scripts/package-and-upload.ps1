@@ -1,6 +1,11 @@
 [CmdletBinding()]
 param(
     [switch]$SkipUpload,
+    [switch]$ReleaseLayout,
+    [switch]$BuildInstaller,
+    [switch]$GenerateChecksums,
+    [string]$Version = "",
+    [string]$OutputDir = "",
     [string]$OutputZip = "tooly.zip",
     [string]$UploadUrl = "https://storage.to/upload"
 )
@@ -11,15 +16,27 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
+function Resolve-WorkspaceVersion {
+    param([string]$ExplicitVersion)
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitVersion)) {
+        return $ExplicitVersion.TrimStart("v")
+    }
+    $cargoToml = Get-Content -LiteralPath (Join-Path $RepoRoot "Cargo.toml") -Raw
+    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        return $Matches[1]
+    }
+    throw "Could not resolve workspace version from Cargo.toml."
+}
+
 function Ensure-CMakeOnPath {
     if (Get-Command cmake -ErrorAction SilentlyContinue) {
         return
     }
     $candidates = @(
         "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
-        "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
-        "C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
         "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
+        "C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
+        "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
         "C:\Program Files\CMake\bin"
     )
     foreach ($dir in $candidates) {
@@ -28,7 +45,7 @@ function Ensure-CMakeOnPath {
             return
         }
     }
-    throw "CMake not found on PATH or standard Visual Studio 2022 directories."
+    throw "CMake not found on PATH or standard Visual Studio directories."
 }
 
 function Find-MtExe {
@@ -49,11 +66,40 @@ function Find-MtExe {
     throw "Windows SDK mt.exe not found; required to stamp requireAdministrator manifest into tooly.exe."
 }
 
+function Find-IsccExe {
+    $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    $candidates = @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe"
+    )
+    foreach ($path in $candidates) {
+        if (Test-Path $path) {
+            return $path
+        }
+    }
+    throw "Inno Setup compiler (ISCC.exe) not found on PATH or standard install locations."
+}
+
+$ResolvedVersion = Resolve-WorkspaceVersion -ExplicitVersion $Version
 Ensure-CMakeOnPath
 $MtExe = Find-MtExe
 
-Write-Host "[1/5] Building release binary (x86_64-pc-windows-msvc)..."
-& cargo build --release --target x86_64-pc-windows-msvc -p tooly-app
+$OutDirFull = if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $RepoRoot
+} elseif ([System.IO.Path]::IsPathRooted($OutputDir)) {
+    $OutputDir
+} else {
+    Join-Path $RepoRoot $OutputDir
+}
+if (-not (Test-Path $OutDirFull)) {
+    New-Item -ItemType Directory -Path $OutDirFull -Force | Out-Null
+}
+
+Write-Host "[1/6] Building release binary v$ResolvedVersion (x86_64-pc-windows-msvc)..."
+& cargo build --release --locked --target x86_64-pc-windows-msvc -p tooly-app
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release failed with exit code $LASTEXITCODE"
 }
@@ -71,7 +117,7 @@ if (-not (Test-Path $ReadmePath)) {
     throw "README.md not found at $ReadmePath"
 }
 
-Write-Host "[2/5] Stamping UAC requireAdministrator + PerMonitorV2 + longPathAware manifest via mt.exe..."
+Write-Host "[2/6] Stamping and verifying UAC requireAdministrator + PerMonitorV2 + longPathAware manifest..."
 & $MtExe -nologo -manifest $ManifestPath "-outputresource:$ExePath;#1"
 if ($LASTEXITCODE -ne 0) {
     throw "mt.exe failed to stamp application manifest (exit code $LASTEXITCODE)"
@@ -95,16 +141,21 @@ try {
     }
 }
 
-$ZipFullPath = if ([System.IO.Path]::IsPathRooted($OutputZip)) {
-    $OutputZip
+$ZipName = if ($ReleaseLayout) {
+    "tooly-v$ResolvedVersion-x86_64-portable.zip"
 } else {
-    Join-Path $RepoRoot $OutputZip
+    $OutputZip
+}
+$ZipFullPath = if ([System.IO.Path]::IsPathRooted($ZipName)) {
+    $ZipName
+} else {
+    Join-Path $OutDirFull $ZipName
 }
 if (Test-Path $ZipFullPath) {
     Remove-Item -LiteralPath $ZipFullPath -Force
 }
 
-Write-Host "[3/5] Packaging strict 4-entry portable archive: $ZipFullPath"
+Write-Host "[3/6] Packaging strict 4-entry portable archive: $ZipFullPath"
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -134,7 +185,7 @@ try {
     $zip.Dispose()
 }
 
-Write-Host "[4/5] Verifying strict 4-entry whitelist and SHA-256 checksums..."
+Write-Host "[4/6] Verifying strict 4-entry archive whitelist..."
 $expected = @("tooly.exe", "README.md", "Logs/", "Logs/placeholder.log")
 $verify = [System.IO.Compression.ZipFile]::OpenRead($ZipFullPath)
 try {
@@ -151,21 +202,61 @@ try {
     $verify.Dispose()
 }
 
-$exeSizeMb = [Math]::Round((Get-Item $ExePath).Length / 1MB, 2)
-$zipSizeMb = [Math]::Round((Get-Item $ZipFullPath).Length / 1MB, 2)
-$exeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash
-$zipHash = (Get-FileHash -Path $ZipFullPath -Algorithm SHA256).Hash
+$ArtifactFiles = [System.Collections.Generic.List[string]]::new()
+$ArtifactFiles.Add($ZipFullPath)
 
-Write-Host "  tooly.exe : $exeSizeMb MB | SHA256: $exeHash"
-Write-Host "  tooly.zip : $zipSizeMb MB | SHA256: $zipHash"
-Write-Host "  Entries   : $($expected -join ', ')"
+if ($ReleaseLayout) {
+    $StandaloneExe = Join-Path $OutDirFull "tooly-v$ResolvedVersion-x86_64.exe"
+    Copy-Item -LiteralPath $ExePath -Destination $StandaloneExe -Force
+    $ArtifactFiles.Add($StandaloneExe)
+}
+
+if ($BuildInstaller) {
+    Write-Host "[5/6] Building Windows x64 Inno Setup installer..."
+    $IsccExe = Find-IsccExe
+    $IssPath = Join-Path $RepoRoot "installer\tooly.iss"
+    $SetupBaseName = "tooly-v$ResolvedVersion-x86_64-setup"
+    & $IsccExe `
+        "/Q" `
+        "/DMyAppVersion=$ResolvedVersion" `
+        "/DSourceExe=$ExePath" `
+        "/DOutputDir=$OutDirFull" `
+        "/DOutputBaseFilename=$SetupBaseName" `
+        $IssPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC.exe failed with exit code $LASTEXITCODE"
+    }
+    $SetupPath = Join-Path $OutDirFull "$SetupBaseName.exe"
+    if (-not (Test-Path $SetupPath)) {
+        throw "Installer output not found at $SetupPath"
+    }
+    $ArtifactFiles.Add($SetupPath)
+} else {
+    Write-Host "[5/6] Windows installer build skipped (pass -BuildInstaller to enable)."
+}
+
+$checksumLines = [System.Collections.Generic.List[string]]::new()
+foreach ($file in $ArtifactFiles) {
+    $item = Get-Item -LiteralPath $file
+    $sizeMb = [Math]::Round($item.Length / 1MB, 2)
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host ("  {0,-42} {1,7} MB | SHA256: {2}" -f $item.Name, $sizeMb, $hash)
+    $checksumLines.Add("$hash  $($item.Name)")
+}
+
+if ($GenerateChecksums) {
+    $ChecksumsPath = Join-Path $OutDirFull "SHA256SUMS.txt"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($ChecksumsPath, $checksumLines, $utf8NoBom)
+    Write-Host "  Wrote checksums manifest: $ChecksumsPath"
+}
 
 if ($SkipUpload) {
-    Write-Host "[5/5] Upload skipped (-SkipUpload)."
+    Write-Host "[6/6] Upload skipped (-SkipUpload)."
     exit 0
 }
 
-Write-Host "[5/5] Uploading $ZipFullPath to $UploadUrl..."
+Write-Host "[6/6] Uploading $ZipFullPath to $UploadUrl..."
 $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
 if (-not $curlCmd) {
     throw "curl.exe is required for uploading to $UploadUrl"
