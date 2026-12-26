@@ -10,6 +10,7 @@ pub mod process;
 pub mod registry;
 pub mod security;
 pub mod telemetry;
+pub mod window_theme;
 pub mod wmi;
 
 pub use certificate::WinCertificateStore;
@@ -22,4 +23,5 @@ pub use process::WinProcessRunner;
 pub use registry::WinRegistryService;
 pub use security::{WinElevationService, WinHostIdentityProvider};
 pub use telemetry::WinTelemetryService;
+pub use window_theme::sync_thread_windows_dark_mode;
 pub use wmi::WinWmiService;

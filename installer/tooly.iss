@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "0.1.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\target\x86_64-pc-windows-msvc\release\tooly.exe"

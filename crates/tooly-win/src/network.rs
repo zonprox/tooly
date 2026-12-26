@@ -45,7 +45,8 @@ const HIDDEN_ADAPTER_PATTERNS: &[&str] = &[
 /// `GetAdaptersAddresses`, full per-adapter controls, and streaming `reqwest` downloads.
 pub struct WinNetworkService {
     runner: Arc<WinProcessRunner>,
-    http: reqwest::Client,
+    http_text: reqwest::Client,
+    http_download: reqwest::Client,
 }
 
 impl Default for WinNetworkService {
@@ -56,12 +57,33 @@ impl Default for WinNetworkService {
 
 impl WinNetworkService {
     pub fn new(runner: Arc<WinProcessRunner>) -> Self {
-        let http = reqwest::Client::builder()
+        let http_text = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(60))
-            .user_agent("Tooly/1.0 (Windows NT 10.0; Win64; x64)")
+            .user_agent(concat!(
+                "Tooly/",
+                env!("CARGO_PKG_VERSION"),
+                " (Windows NT 10.0; Win64; x64)"
+            ))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { runner, http }
+        // Streaming installer downloads use connect + per-chunk read timeouts instead of a
+        // short total request timeout so large binaries (100+ MB) do not fail mid-transfer.
+        let http_download = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(60))
+            .user_agent(concat!(
+                "Tooly/",
+                env!("CARGO_PKG_VERSION"),
+                " (Windows NT 10.0; Win64; x64)"
+            ))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            runner,
+            http_text,
+            http_download,
+        }
     }
 }
 
@@ -390,7 +412,7 @@ impl NetworkService for WinNetworkService {
             }
             let mut resp = tokio::select! {
                 _ = ct.cancelled() => return Err(ToolyError::Cancelled),
-                r = self.http.get(url).send() => r.map_err(|e| ToolyError::Network(e.to_string()))?,
+                r = self.http_download.get(url).send() => r.map_err(|e| ToolyError::Network(e.to_string()))?,
             };
             if !resp.status().is_success() {
                 return Err(ToolyError::Network(format!(
@@ -398,11 +420,43 @@ impl NetworkService for WinNetworkService {
                     resp.status()
                 )));
             }
+
+            let expects_binary = matches!(
+                Path::new(destination_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("exe" | "msi" | "zip")
+            );
+            if expects_binary
+                && resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct_hdr| ct_hdr.to_ascii_lowercase().contains("text/html"))
+            {
+                return Err(ToolyError::Network(format!(
+                    "Server returned HTML content instead of an installer/archive for '{url}'"
+                )));
+            }
+
             let mut file = tokio::fs::File::create(destination_path).await?;
+            let mut checked_header = false;
             while let Some(chunk) = tokio::select! {
                 _ = ct.cancelled() => return Err(ToolyError::Cancelled),
                 c = resp.chunk() => c.map_err(|e| ToolyError::Network(e.to_string()))?,
             } {
+                if !checked_header && !chunk.is_empty() {
+                    checked_header = true;
+                    if expects_binary && looks_like_html_bytes(&chunk) {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(destination_path).await;
+                        return Err(ToolyError::Network(format!(
+                            "Downloaded payload from '{url}' is an HTML document instead of an installer/archive"
+                        )));
+                    }
+                }
                 file.write_all(&chunk).await?;
             }
             file.flush().await?;
@@ -418,7 +472,7 @@ impl NetworkService for WinNetworkService {
         Box::pin(async move {
             let resp = tokio::select! {
                 _ = ct.cancelled() => return Err(ToolyError::Cancelled),
-                r = self.http.get(url).send() => r.map_err(|e| ToolyError::Network(e.to_string()))?,
+                r = self.http_text.get(url).send() => r.map_err(|e| ToolyError::Network(e.to_string()))?,
             };
             if !resp.status().is_success() {
                 return Err(ToolyError::Network(format!(
@@ -433,6 +487,13 @@ impl NetworkService for WinNetworkService {
             Ok(text)
         })
     }
+}
+
+fn looks_like_html_bytes(bytes: &[u8]) -> bool {
+    let prefix = std::str::from_utf8(&bytes[..bytes.len().min(512)]).unwrap_or("");
+    let trimmed = prefix.trim_start_matches(['\u{FEFF}', ' ', '\t', '\r', '\n']);
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("<!doctype html") || low.starts_with("<html") || low.starts_with("<head")
 }
 
 fn send_icmp_echo_v4(ip: Ipv4Addr, timeout_ms: u32) -> bool {

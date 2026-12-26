@@ -2,11 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tooly_core::safety::{
-    AtomicRegistryService, DEFAULT_HEADROOM_MULTIPLIER, ElevationGuard, ProcessLockGuard,
-    ResourceGuard,
+    AtomicRegistryService, DEFAULT_HEADROOM_MULTIPLIER, ELEVATED_RELAUNCH_FLAG, ElevationGuard,
+    ProcessLockGuard, ResourceGuard, StartupElevationDecision,
 };
 use tooly_core::traits::{
-    ElevationService, FileSystemService, ProcessRunner, RegistryService, RegistryValue,
+    ElevationRelaunchOutcome, ElevationService, FileSystemService, ProcessRunner, RegistryService,
+    RegistryValue,
 };
 use tooly_core::utilities::formatters::{quote_windows_arg, sanitize_ascii};
 use tooly_core::utilities::registry_path::RegistryPathNormalizer;
@@ -161,6 +162,56 @@ fn elevation_guard_asserts_admin_state() {
     assert!(guard.is_elevated());
     assert!(guard.assert_elevated("Registry Repair").is_ok());
     assert!(guard.assert_elevated("   ").is_err());
+}
+
+#[test]
+fn elevation_guard_auto_relaunch_handles_uac_and_prevents_loops() {
+    let fake = Arc::new(FakeElevation::new(true));
+    let guard = ElevationGuard::new(Some(fake.clone()));
+
+    // Already elevated -> proceed immediately with zero relaunch calls
+    assert_eq!(
+        guard.ensure_elevated_or_relaunch(&[]),
+        StartupElevationDecision::Proceed
+    );
+    assert!(fake.relaunch_calls().is_empty());
+
+    // Non-elevated first launch -> relaunches via UAC and appends sentinel flag
+    fake.set_elevated(false);
+    fake.set_relaunch_outcome(ElevationRelaunchOutcome::Relaunched);
+    assert_eq!(
+        guard.ensure_elevated_or_relaunch(&["--debug".into()]),
+        StartupElevationDecision::Relaunched
+    );
+    assert_eq!(
+        fake.relaunch_calls(),
+        vec![vec![
+            "--debug".to_string(),
+            ELEVATED_RELAUNCH_FLAG.to_string()
+        ]]
+    );
+
+    // User cancels UAC prompt -> CancelledByUser
+    fake.set_relaunch_outcome(ElevationRelaunchOutcome::CancelledByUser);
+    assert_eq!(
+        guard.ensure_elevated_or_relaunch(&[]),
+        StartupElevationDecision::CancelledByUser
+    );
+
+    // OS launch failure -> Failed
+    fake.set_relaunch_outcome(ElevationRelaunchOutcome::Failed("access denied".into()));
+    assert_eq!(
+        guard.ensure_elevated_or_relaunch(&[]),
+        StartupElevationDecision::Failed("access denied".into())
+    );
+
+    // Sentinel flag already present -> LoopBlocked without invoking ShellExecuteExW again
+    let before = fake.relaunch_calls().len();
+    assert_eq!(
+        guard.ensure_elevated_or_relaunch(&[ELEVATED_RELAUNCH_FLAG.into()]),
+        StartupElevationDecision::LoopBlocked
+    );
+    assert_eq!(fake.relaunch_calls().len(), before);
 }
 
 #[tokio::test]

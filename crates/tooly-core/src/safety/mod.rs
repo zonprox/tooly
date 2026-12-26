@@ -4,7 +4,7 @@ pub mod process_lock_guard;
 pub mod resource_guard;
 
 pub use atomic_registry::AtomicRegistryService;
-pub use elevation_guard::ElevationGuard;
+pub use elevation_guard::{ELEVATED_RELAUNCH_FLAG, ElevationGuard, StartupElevationDecision};
 pub use process_lock_guard::{
     DEFAULT_GRACEFUL_TIMEOUT, OFFICE_CORE_PROCESSES, ProcessLockGuard, ProcessRestartGuard,
     SPOOLER_PROCESSES,

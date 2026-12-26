@@ -30,69 +30,105 @@ const SMB_SERVICES: &[&str] = &[
     "LanmanWorkstation",
 ];
 
-/// Full 12-item canonical printer error catalog enriched with human-readable symptoms for smart search.
+/// Full 12-item canonical printer error catalog enriched with role and human-readable symptoms.
 pub const PRINTER_ERROR_CATALOG: &[PrinterErrorCatalogEntry] = &[
     PrinterErrorCatalogEntry {
         code: "0x0000011b",
-        symptom: "Cannot connect to shared network printer (RPC privacy PrintNightmare update)",
+        role: PrinterRemediationRole::Server,
+        symptom: "RPC Privacy & Endpoint",
         summary: "Disables RPC privacy requirement & registers remote RPC endpoint",
     },
     PrinterErrorCatalogEntry {
         code: "0x00000709",
-        symptom: "Operation could not be completed / cannot set default shared printer",
+        role: PrinterRemediationRole::Both,
+        symptom: "Named Pipes & Default",
         summary: "Forces RPC over Named Pipes (RpcProtocols=7) & enables legacy default printer mode",
     },
     PrinterErrorCatalogEntry {
         code: "0x0000007c",
-        symptom: "Driver copy failure on Windows 11 22H2+ shared printer connect",
+        role: PrinterRemediationRole::Client,
+        symptom: "Win 11 CopyFilesPolicy",
         summary: "Enables CopyFilesPolicy=1 for client-side driver copy",
     },
     PrinterErrorCatalogEntry {
         code: "0x0000007e",
-        symptom: "Specified module could not be found (missing mscms.dll / corrupt print DLLs)",
+        role: PrinterRemediationRole::Both,
+        symptom: "Print DLLs & mscms",
         summary: "Re-registers printui/prntvpt, recompiles prnprov.mof, restores mscms.dll",
     },
     PrinterErrorCatalogEntry {
         code: "0x00000bcb",
-        symptom: "Point & Print driver installation blocked for non-administrators",
+        role: PrinterRemediationRole::Client,
+        symptom: "Point & Print Install",
         summary: "Configures Point & Print non-admin installation & suppresses elevation prompts",
     },
     PrinterErrorCatalogEntry {
         code: "0x00000002",
-        symptom: "System cannot find printer driver store paths (Windows x64)",
+        role: PrinterRemediationRole::Both,
+        symptom: "x64 Driver Store",
         summary: "Restores x64 driver/prtprocs directories, sets W32X64 registry keys, runs pnputil scan",
     },
     PrinterErrorCatalogEntry {
         code: "0x00000006",
-        symptom: "Invalid print spooler handle / stalled print queue",
+        role: PrinterRemediationRole::Both,
+        symptom: "Stalled Print Queue",
         summary: "Purges stalled spool files and restarts Print Spooler",
     },
     PrinterErrorCatalogEntry {
         code: "0x00000057",
-        symptom: "Invalid printer parameter / corrupted HKCU printer connections",
+        role: PrinterRemediationRole::Client,
+        symptom: "Reset HKCU Links",
         summary: "Backs up & resets HKCU\\Printers\\Connections and restores DefaultSpoolDirectory",
     },
     PrinterErrorCatalogEntry {
         code: "0x000003e3",
-        symptom: "I/O operation aborted due to hung print jobs",
+        role: PrinterRemediationRole::Both,
+        symptom: "Aborted I/O Jobs",
         summary: "Purges stuck .spl/.shd/.tmp files and restarts Spooler",
     },
     PrinterErrorCatalogEntry {
         code: "SpoolerCrash",
-        symptom: "Print Spooler service crashes repeatedly or fails to start",
+        role: PrinterRemediationRole::Both,
+        symptom: "Spooler Crash Recovery",
         summary: "Purges queue, repairs SYSTEM/Admin ACLs via icacls, links RPCSS dependency",
     },
     PrinterErrorCatalogEntry {
         code: "NePortConflict",
-        symptom: "Office / Windows print dialog hangs due to stale NeXX virtual ports",
+        role: PrinterRemediationRole::Client,
+        symptom: "Clean NeXX Ports",
         summary: "Removes orphaned NeXX entries in HKCU\\...\\PrinterPorts",
     },
     PrinterErrorCatalogEntry {
         code: "RefreshConnections",
-        symptom: "Stale or broken UNC network printer mappings",
+        role: PrinterRemediationRole::Client,
+        symptom: "Refresh UNC Shares",
         summary: "Probes UNC servers (ICMP/445), reconnects reachable printers, cleans dead links",
     },
 ];
+
+/// Additional print-server host fixes surfaced alongside `PRINTER_ERROR_CATALOG`.
+pub const PRINTER_SERVER_EXTRAS: &[PrinterErrorCatalogEntry] = &[
+    PrinterErrorCatalogEntry {
+        code: "RpcProtocols",
+        role: PrinterRemediationRole::Server,
+        symptom: "Host Named Pipes",
+        summary: "Sets RpcProtocols=7 on print host to accept Named Pipes",
+    },
+    PrinterErrorCatalogEntry {
+        code: "SpoolerHealth",
+        role: PrinterRemediationRole::Server,
+        symptom: "Spool ACL & RPCSS",
+        summary: "Repairs SYSTEM/Admin ACLs on spool\\PRINTERS and enforces RPCSS dependency",
+    },
+];
+
+/// Returns all role-tagged printer fixes (Server, Client, and Both) for guided checklist selection.
+pub fn all_printer_role_fixes() -> Vec<PrinterErrorCatalogEntry> {
+    let mut out = Vec::with_capacity(PRINTER_ERROR_CATALOG.len() + PRINTER_SERVER_EXTRAS.len());
+    out.extend_from_slice(PRINTER_ERROR_CATALOG);
+    out.extend_from_slice(PRINTER_SERVER_EXTRAS);
+    out
+}
 
 pub const SERVER_BATCH_TOKENS: &[&str] = &[
     "RpcAuthnLevel",
@@ -1066,6 +1102,114 @@ impl PrinterService {
             spooler_restarted: restarted,
             success: all_ok && restarted,
             message: msg,
+        }
+    }
+
+    /// Executes an arbitrary user-selected subset of printer error codes or granular tokens,
+    /// deduplicating registry backups and restarting Print Spooler once at completion.
+    pub async fn remediate_selected_tokens(
+        &self,
+        tokens: &[String],
+        ct: &CancellationToken,
+    ) -> BatchPrinterRemediationResult {
+        let mut unique = Vec::new();
+        let mut seen_tokens = HashSet::new();
+        for tok in tokens {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() && seen_tokens.insert(trimmed.to_ascii_lowercase()) {
+                unique.push(trimmed.to_string());
+            }
+        }
+
+        let mut results = Vec::with_capacity(unique.len());
+        let mut backups = Vec::new();
+        let mut backed_up_keys = HashSet::new();
+
+        for token in &unique {
+            if ct.is_cancelled() {
+                break;
+            }
+            let res = self
+                .execute_selected_item(token, &mut backed_up_keys, &mut backups, ct)
+                .await;
+            results.push(res);
+        }
+
+        let restarted = if results.is_empty() || ct.is_cancelled() {
+            false
+        } else {
+            self.restart_spooler(ct).await
+        };
+        let all_ok = !results.is_empty() && results.iter().all(|r| r.success);
+        let msg = format!(
+            "Applied {}/{} selected printer fix(es) (spooler_restarted={restarted}).",
+            results.iter().filter(|r| r.success).count(),
+            results.len()
+        );
+
+        BatchPrinterRemediationResult {
+            role: PrinterRemediationRole::Both,
+            actions_executed: results.len(),
+            results,
+            backup_paths: backups,
+            spooler_restarted: restarted,
+            success: all_ok && restarted,
+            message: msg,
+        }
+    }
+
+    async fn execute_selected_item(
+        &self,
+        token: &str,
+        seen: &mut HashSet<String>,
+        backups: &mut Vec<String>,
+        ct: &CancellationToken,
+    ) -> PrinterRemediationResult {
+        let lower = token.to_ascii_lowercase();
+        let sub_tokens: Option<&[&str]> = match lower.as_str() {
+            "0x0000011b" => Some(&["RpcAuthnLevel", "RemoteRpcEndPoint"]),
+            "0x00000709" => Some(&["RpcNamedPipe", "RpcProtocols", "DefaultPrinterKey"]),
+            "0x0000007c" => Some(&["CopyFilesPolicy"]),
+            "0x00000bcb" => Some(&["PointAndPrintAdmin", "PointAndPrintPrompts"]),
+            "0x00000002" => Some(&["DriverStoreRepair"]),
+            "0x00000006" | "0x000003e3" => Some(&["ClearStalledJobs"]),
+            "neportconflict" => Some(&["NePorts"]),
+            "refreshconnections" => Some(&["RefreshConnections"]),
+            _ => None,
+        };
+
+        if let Some(steps) = sub_tokens {
+            let mut all_ok = true;
+            for &step in steps {
+                let r = self
+                    .execute_granular_token(step, seen, backups, true, ct)
+                    .await;
+                all_ok = all_ok && r.success;
+            }
+            return PrinterRemediationResult {
+                error_code: token.to_string(),
+                remediation_action: format!("Selected printer fix '{token}'"),
+                policy_applied: all_ok,
+                services_restarted: false,
+                success: all_ok,
+                message: format!(
+                    "Remediation for '{token}' {}",
+                    if all_ok { "succeeded" } else { "failed" }
+                ),
+                backup_paths: backups.clone(),
+            };
+        }
+
+        match lower.as_str() {
+            "0x0000007e" | "0x00000057" | "0x0000057" | "spoolercrash" => {
+                let r = self.remediate_printer_error(token, ct).await;
+                backups.extend(r.backup_paths.clone());
+                r
+            }
+            _ => {
+                self.execute_granular_token(token, seen, backups, true, ct)
+                    .await
+            }
         }
     }
 

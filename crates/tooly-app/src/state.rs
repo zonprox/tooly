@@ -2,65 +2,148 @@ use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tooly_core::models::{
-    ActivityLogEntry, BackupValidationResult, CertExportFormat, CertStoreLocation,
-    DiagnosticFinding, DomainReachabilityResult, GdiAuditResult, LocalAccountItem, LogLevel,
-    MapiDataFileInfo, NetworkAdapterInfo, PointAndPrintPolicyAuditResult, PointAndPrintPreset,
-    PrinterInfo, PrinterPortDiagnosticResult, PrinterRemediationRole, SpoolerServiceStatus,
-    StorageCleanupEstimate, TelemetrySnapshot, UserProfileMap, WingetInstalledApp, WingetPackage,
-    WingetStatus, WingetUpdateItem, WorkspaceDomain,
+    ActivityLogEntry, AppVersionState, BackupValidationResult, CatalogAppStatus, CertExportFormat,
+    CertStoreLocation, DiagnosticFinding, DomainReachabilityResult, FindingSeverity,
+    GdiAuditResult, LocalAccountItem, LogLevel, MapiDataFileInfo, NetworkAdapterInfo,
+    OfficeC2rInventory, OfficeCleanUninstallOptions, OfficeInstallConfig, OfficeProductFamily,
+    PointAndPrintPolicyAuditResult, PointAndPrintPreset, PrinterInfo, PrinterPortDiagnosticResult,
+    PrinterRemediationRole, SpoolerServiceStatus, StorageCleanupEstimate, TelemetrySnapshot,
+    UserProfileMap, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
+    WorkspaceDomain,
 };
 
 pub const MAX_LOG_ENTRIES: usize = 5000;
+pub const DEFAULT_OUTLOOK_FOLDER: &str = r"D:\Outlook Files";
+pub const DEFAULT_PST_FILENAME: &str = "NewDefault.pst";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SystemSegment {
-    OsHealth,
-    Network,
-    Printers,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackagesFilter {
-    EnterpriseBundle,
-    Installed,
-    Updates,
-    Discover,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppsSegment {
-    Packages,
-    OfficeMail,
-    Tuning,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdentitySegment {
-    AccountsDomain,
-    ProfileBackup,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrawerTab {
-    Console,
-    Rollbacks,
+pub enum GuidedTab {
+    Care,
+    Fix,
+    Apps,
+    Backup,
+    Admin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InspectorTarget {
+pub struct CareReceiptItem {
+    pub title: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarePhase {
+    Scanning {
+        completed: usize,
+        total: usize,
+        detail: String,
+    },
+    Ready,
+    Running {
+        step: usize,
+        total: usize,
+        label: String,
+    },
+    Receipt(Vec<CareReceiptItem>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixTopic {
+    Windows,
+    Network,
+    Printers,
+    Office,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PstWizardAction {
+    Relocate,
+    NewDefaultPst,
+    Backup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixDetail {
     None,
     Adapter(String),
     Printer(String),
-    MapiStore(String),
+    PstWizard {
+        source_path: Option<String>,
+        registry_path: Option<String>,
+        display_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrinterViewMode {
+    Fixes,
+    Devices,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrinterRoleFilter {
+    All,
+    Server,
+    Client,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppsMode {
+    BundleWizard,
+    WingetCatalog,
+    OfficeC2r,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficeC2rActionTab {
+    Install,
+    CleanUninstall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppsStatusFilter {
+    All,
+    Pending,
+    Upgrade,
+    Install,
+    Installed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupMode {
+    Backup,
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminSection {
+    Accounts,
+    Domain,
+    Defaults,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminDetail {
+    None,
     LocalAccount(String),
     NewLocalAccount,
-    Package {
-        id: String,
-        name: String,
-        version: String,
-        available: Option<String>,
-        installed: bool,
-    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainActionChoice {
+    UnlockUser,
+    Join,
+    Disjoin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetKind {
+    None,
+    Activity,
+    Rollbacks,
+    Specs,
 }
 
 pub struct ActiveOperation {
@@ -89,23 +172,28 @@ pub struct CommandEntry {
     pub action: ToolyAction,
 }
 
-/// Unified typed action bus powering Overview findings, 4 Workspaces, 5 Inspectors,
-/// 3 One-Click Playbooks, Command Palette (`Ctrl+K`), and 1-Click Registry Rollbacks.
+/// Unified typed action bus powering Guided Care, 4 Fix Ladders, 5 Stepper Wizards,
+/// Keyboard Command Palette (`Ctrl+K`), Slide-Over Sheets, and 1-Click Registry Rollbacks.
 #[derive(Debug, Clone)]
 pub enum ToolyAction {
     // Navigation & Refresh
+    SwitchTab(GuidedTab),
+    OpenFixTopic(FixTopic),
+    OpenFixDetail(FixTopic, FixDetail),
+    OpenAppsMode(AppsMode),
+    OpenBackupMode(BackupMode),
+    OpenAdminSection(AdminSection),
+    OpenAdminDetail(AdminDetail),
+    OpenSheet(SheetKind),
     SwitchWorkspace(WorkspaceDomain),
-    SwitchSystemSegment(SystemSegment),
-    SwitchAppsSegment(AppsSegment),
-    SwitchIdentitySegment(IdentitySegment),
-    OpenInspector(InspectorTarget),
     RefreshAllTriage,
 
-    // Overview Playbooks
+    // Care Playbooks & Batch
+    RunGuidedCareBatch(Vec<(String, ToolyAction)>),
     PlaybookEndpointTuneUp,
     PlaybookQuickSupportBackup,
 
-    // System -> OS Health
+    // Fix -> Windows & Storage
     RunDismSfcCombo {
         wim_source: Option<String>,
         limit_access: bool,
@@ -129,7 +217,7 @@ pub enum ToolyAction {
         reset_base: bool,
     },
 
-    // System -> Network
+    // Fix -> Network & LAN
     RemediateNetworkStack,
     FlushDns,
     RenewDhcp,
@@ -162,7 +250,7 @@ pub enum ToolyAction {
         mtu: u32,
     },
 
-    // System -> Printers
+    // Fix -> Printers
     RefreshPrinters,
     PurgeSpoolerQueue,
     RegisterSpoolerComponents,
@@ -171,32 +259,45 @@ pub enum ToolyAction {
     ApplyPointAndPrint(PointAndPrintPreset),
     RemediatePrinterCode(String),
     RemediatePrinterRole(PrinterRemediationRole),
+    RemediateSelectedPrinters(Vec<String>),
     DiagnosePrinterPorts(String),
     PrinterTestPage(String),
     PrinterPurgeQueue(String),
     PrinterSetDefault(String),
     PrinterResetConnection(String),
 
-    // Apps -> Packages & Winget
+    // Apps -> Bundle & Winget
     InstallCatalogApp {
         app_id: String,
         create_shortcuts: bool,
     },
-    InstallSelectedBundle {
-        app_ids: Vec<String>,
+    UpgradeCatalogApp {
+        app_id: String,
         create_shortcuts: bool,
     },
-    WingetRefreshStatus,
+    DeployNewPcBundle {
+        app_ids: Vec<String>,
+        upgrade_ids: Vec<String>,
+        create_shortcuts: bool,
+        set_chrome_default: bool,
+        set_foxit_default: bool,
+        enforce_ublock: bool,
+    },
+    RefreshCatalogVersions,
     WingetRepairSources,
     WingetUpgradeAll,
     WingetSearch(String),
     WingetLoadInstalled,
-    WingetCheckUpdates,
     WingetInstallPackage(String),
     WingetUpgradePackage(String),
     WingetUninstallPackage(String),
 
-    // Apps -> Office & Mail
+    // Apps -> Office C2R Deploy & Clean Uninstall
+    RefreshOfficeInventory,
+    DeployOfficeC2r(OfficeInstallConfig),
+    CleanUninstallOffice(OfficeCleanUninstallOptions),
+
+    // Fix -> Office & Outlook
     WordQuickRepair,
     ExcelQuickRepair,
     PowerPointQuickRepair,
@@ -234,7 +335,7 @@ pub enum ToolyAction {
         backup_dir: String,
     },
 
-    // Apps -> Tuning
+    // Admin -> Defaults & Debloat
     SetDefaultBrowserChrome,
     SetDefaultPdfFoxit,
     ConfigureUblockPolicy,
@@ -243,7 +344,7 @@ pub enum ToolyAction {
         url: String,
     },
 
-    // Identity -> Accounts & Domain
+    // Admin -> Accounts & Domain
     RefreshLocalAccounts,
     EnableBuiltInAdmin,
     CreateLocalAccount {
@@ -279,7 +380,7 @@ pub enum ToolyAction {
         workgroup: String,
     },
 
-    // Identity -> Profile Backup
+    // Backup -> Profile Backup & Restore
     ExecuteProfileBackup {
         username: Option<String>,
         dest_dir: String,
@@ -303,39 +404,70 @@ pub enum ToolyAction {
     RollbackRegistryRecord(String),
 }
 
-/// Pure data snapshot backing the reactive GPUI workbench.
+/// Pure data snapshot backing the Visual-First Guided Care GPUI workbench.
 pub struct AppData {
-    // Shell & Navigation
-    pub active_workspace: WorkspaceDomain,
-    pub system_segment: SystemSegment,
-    pub apps_segment: AppsSegment,
-    pub packages_filter: PackagesFilter,
-    pub identity_segment: IdentitySegment,
-    pub nav_expanded: bool,
-    pub inspector: InspectorTarget,
+    // Primary Guided Navigation
+    pub active_tab: GuidedTab,
+    pub care_phase: CarePhase,
+    pub care_selected_ids: HashSet<String>,
 
-    // Overlays & Console Drawer
+    // Fix State
+    pub fix_topic: Option<FixTopic>,
+    pub fix_detail: FixDetail,
+    pub pst_wizard_step: usize,
+    pub pst_wizard_action: PstWizardAction,
+    pub printer_view_mode: PrinterViewMode,
+    pub printer_role_filter: PrinterRoleFilter,
+    pub printer_selected_codes: HashSet<String>,
+    pub printer_applied_codes: HashSet<String>,
+
+    // Apps State
+    pub apps_mode: AppsMode,
+    pub apps_wizard_step: usize,
+    pub apps_status_filter: AppsStatusFilter,
+    pub selected_bundle_ids: HashSet<String>,
+    pub create_shortcuts: bool,
+    pub wizard_set_chrome: bool,
+    pub wizard_set_foxit: bool,
+    pub wizard_enforce_ublock: bool,
+    pub catalog_statuses: Vec<CatalogAppStatus>,
+
+    // Apps -> Office C2R Guided Wizard State
+    pub office_c2r_tab: OfficeC2rActionTab,
+    pub office_c2r_step: usize,
+    pub office_c2r_family: OfficeProductFamily,
+    pub office_c2r_config: OfficeInstallConfig,
+    pub office_c2r_uninstall: OfficeCleanUninstallOptions,
+    pub office_inventory: Option<OfficeC2rInventory>,
+
+    // Backup State
+    pub backup_mode: BackupMode,
+    pub backup_wizard_step: usize,
+    pub restore_wizard_step: usize,
+
+    // Admin State
+    pub admin_section: AdminSection,
+    pub admin_detail: AdminDetail,
+    pub domain_wizard_step: usize,
+    pub domain_action_choice: DomainActionChoice,
+
+    // Overlays, Sheets & Logs
+    pub sheet: SheetKind,
     pub command_palette_open: bool,
-    pub drawer_open: bool,
-    pub drawer_tab: DrawerTab,
+    pub palette_selected_idx: usize,
     pub log_level_filter: Option<LogLevel>,
     pub logs: VecDeque<ActivityLogEntry>,
     pub error_count: usize,
     pub warning_count: usize,
     pub latest_log_line: String,
 
-    // Active Operation & Feedback
+    // Active Operation & Telemetry
     pub active_op: Option<ActiveOperation>,
-    pub completion_banner: Option<(bool, String)>,
     pub scan_in_progress: bool,
-    pub scan_status: String,
-
-    // Overview & Telemetry
     pub telemetry: TelemetrySnapshot,
     pub findings: Vec<DiagnosticFinding>,
-    pub specs_expanded: bool,
 
-    // System Health State
+    // Windows Health State
     pub temp_age_hours: i64,
     pub win_sxs_reset_base: bool,
     pub save_cleanup_manifest: bool,
@@ -344,41 +476,36 @@ pub struct AppData {
     pub storage_estimate: StorageCleanupEstimate,
     pub advanced_os_open: bool,
 
-    // Connectivity & Printers State
+    // Network & Printers State
     pub adapters: Vec<NetworkAdapterInfo>,
     pub adapters_advanced_open: bool,
     pub printers: Vec<PrinterInfo>,
     pub spooler_status: Option<SpoolerServiceStatus>,
     pub pnp_audit: Option<PointAndPrintPolicyAuditResult>,
     pub last_port_diag: Option<PrinterPortDiagnosticResult>,
-    pub printers_advanced_open: bool,
     pub adapter_use_dhcp_ip: bool,
     pub adapter_use_dhcp_dns: bool,
 
-    // Apps -> Packages & Winget State
-    pub selected_bundle_ids: HashSet<String>,
-    pub create_shortcuts: bool,
+    // Winget State
     pub winget_status: Option<WingetStatus>,
     pub winget_installed: Vec<WingetInstalledApp>,
     pub winget_updates: Vec<WingetUpdateItem>,
     pub winget_search_results: Vec<WingetPackage>,
 
-    // Apps -> Office & Mail State
+    // Office & Mail State
     pub office_online_repair: bool,
     pub office_disable_hw_accel: bool,
     pub office_advanced_open: bool,
-    pub office_danger_open: bool,
     pub mapi_stores: Vec<MapiDataFileInfo>,
     pub gdi_audits: Vec<GdiAuditResult>,
 
-    // Apps -> Tuning State
+    // Tuning State
     pub tuning_custom_open: bool,
 
     // Identity & Backup State
     pub local_accounts: Vec<LocalAccountItem>,
     pub new_account_is_admin: bool,
     pub domain_reachability: Option<DomainReachabilityResult>,
-    pub domain_join_open: bool,
     pub profile_map: Option<UserProfileMap>,
     pub backup_bookmarks: bool,
     pub backup_certs: bool,
@@ -396,28 +523,55 @@ impl Default for AppData {
             default_bundle.insert(id.to_string());
         }
         Self {
-            active_workspace: WorkspaceDomain::Overview,
-            system_segment: SystemSegment::OsHealth,
-            apps_segment: AppsSegment::Packages,
-            packages_filter: PackagesFilter::EnterpriseBundle,
-            identity_segment: IdentitySegment::AccountsDomain,
-            nav_expanded: true,
-            inspector: InspectorTarget::None,
+            active_tab: GuidedTab::Care,
+            care_phase: CarePhase::Scanning {
+                completed: 0,
+                total: 9,
+                detail: "Initializing endpoint diagnostics...".into(),
+            },
+            care_selected_ids: HashSet::new(),
+            fix_topic: None,
+            fix_detail: FixDetail::None,
+            pst_wizard_step: 0,
+            pst_wizard_action: PstWizardAction::Relocate,
+            printer_view_mode: PrinterViewMode::Fixes,
+            printer_role_filter: PrinterRoleFilter::All,
+            printer_selected_codes: HashSet::new(),
+            printer_applied_codes: HashSet::new(),
+            apps_mode: AppsMode::BundleWizard,
+            apps_wizard_step: 0,
+            apps_status_filter: AppsStatusFilter::All,
+            selected_bundle_ids: default_bundle,
+            create_shortcuts: true,
+            wizard_set_chrome: true,
+            wizard_set_foxit: true,
+            wizard_enforce_ublock: true,
+            catalog_statuses: Vec::new(),
+            office_c2r_tab: OfficeC2rActionTab::Install,
+            office_c2r_step: 0,
+            office_c2r_family: OfficeProductFamily::Microsoft365,
+            office_c2r_config: OfficeInstallConfig::default(),
+            office_c2r_uninstall: OfficeCleanUninstallOptions::default(),
+            office_inventory: None,
+            backup_mode: BackupMode::Backup,
+            backup_wizard_step: 0,
+            restore_wizard_step: 0,
+            admin_section: AdminSection::Accounts,
+            admin_detail: AdminDetail::None,
+            domain_wizard_step: 0,
+            domain_action_choice: DomainActionChoice::UnlockUser,
+            sheet: SheetKind::None,
             command_palette_open: false,
-            drawer_open: false,
-            drawer_tab: DrawerTab::Console,
+            palette_selected_idx: 0,
             log_level_filter: None,
             logs: VecDeque::with_capacity(512),
             error_count: 0,
             warning_count: 0,
             latest_log_line: "Ready".into(),
             active_op: None,
-            completion_banner: None,
             scan_in_progress: true,
-            scan_status: "Running startup endpoint triage...".into(),
             telemetry: TelemetrySnapshot::default(),
             findings: Vec::new(),
-            specs_expanded: false,
             temp_age_hours: 24,
             win_sxs_reset_base: false,
             save_cleanup_manifest: true,
@@ -431,11 +585,8 @@ impl Default for AppData {
             spooler_status: None,
             pnp_audit: None,
             last_port_diag: None,
-            printers_advanced_open: false,
             adapter_use_dhcp_ip: true,
             adapter_use_dhcp_dns: true,
-            selected_bundle_ids: default_bundle,
-            create_shortcuts: true,
             winget_status: None,
             winget_installed: Vec::new(),
             winget_updates: Vec::new(),
@@ -443,14 +594,12 @@ impl Default for AppData {
             office_online_repair: false,
             office_disable_hw_accel: true,
             office_advanced_open: false,
-            office_danger_open: false,
             mapi_stores: Vec::new(),
             gdi_audits: Vec::new(),
             tuning_custom_open: false,
             local_accounts: Vec::new(),
             new_account_is_admin: false,
             domain_reachability: None,
-            domain_join_open: false,
             profile_map: None,
             backup_bookmarks: true,
             backup_certs: true,
@@ -466,6 +615,25 @@ impl Default for AppData {
 impl AppData {
     pub fn is_busy(&self) -> bool {
         self.active_op.is_some()
+    }
+
+    /// Deterministic 0-100 endpoint health score derived directly from DiagnosticsEngine findings.
+    pub fn health_score(&self) -> u8 {
+        let mut penalty: u32 = 0;
+        for f in &self.findings {
+            penalty += match f.severity {
+                FindingSeverity::Critical => 25,
+                FindingSeverity::Warning => 12,
+                FindingSeverity::Info => 4,
+            };
+        }
+        100u32.saturating_sub(penalty).max(15) as u8
+    }
+
+    pub fn catalog_status_for(&self, app_id: &str) -> Option<&CatalogAppStatus> {
+        self.catalog_statuses
+            .iter()
+            .find(|s| s.app_id.eq_ignore_ascii_case(app_id))
     }
 
     pub fn push_log(&mut self, entry: ActivityLogEntry) {
@@ -492,5 +660,25 @@ impl AppData {
         self.local_accounts
             .iter()
             .any(|a| a.is_admin && a.is_enabled)
+    }
+
+    pub fn sync_care_selections(&mut self) {
+        let valid: HashSet<String> = self.findings.iter().map(|f| f.id.clone()).collect();
+        self.care_selected_ids.retain(|id| valid.contains(id));
+        if self.care_selected_ids.is_empty() {
+            for f in &self.findings {
+                if f.recommended_action.is_some() {
+                    self.care_selected_ids.insert(f.id.clone());
+                }
+            }
+        }
+    }
+
+    pub fn prune_up_to_date_bundle_selections(&mut self) {
+        for status in &self.catalog_statuses {
+            if status.state == AppVersionState::UpToDate {
+                self.selected_bundle_ids.remove(&status.app_id);
+            }
+        }
     }
 }

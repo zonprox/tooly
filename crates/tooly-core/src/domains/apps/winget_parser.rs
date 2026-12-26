@@ -1,15 +1,16 @@
-use crate::models::{
-    AppInstallResult, WingetExitCodeResult, WingetInstalledApp, WingetPackage, WingetUpdateItem,
-};
+use crate::models::{WingetExitCodeResult, WingetInstalledApp, WingetPackage, WingetUpdateItem};
+use crate::utilities::formatters::sanitize_ascii;
 use regex::Regex;
 use std::sync::LazyLock;
 
-// Well-known Winget CLI exit codes
+// Well-known Winget CLI and Windows Installer exit codes
 pub const EXIT_SUCCESS: i32 = 0;
+pub const EXIT_MSI_FATAL_ERROR: i32 = 1603;
+pub const EXIT_MSI_IN_PROGRESS: i32 = 1618;
 pub const EXIT_REBOOT_REQUIRED: i32 = 3010;
 pub const EXIT_CANCELLED: i32 = 1223;
 pub const EXIT_INVALID_ARGUMENTS: i32 = -1_978_335_230; // 0x8A150002
-pub const EXIT_COMMAND_FAILED: i32 = -1_978_335_229; // 0x8A150003
+pub const EXIT_INSTALLER_HASH_MISMATCH: i32 = -1_978_335_216; // 0x8A150010
 pub const EXIT_NO_APPLICATIONS_FOUND: i32 = -1_978_335_212; // 0x8A150014
 pub const EXIT_MULTIPLE_APPLICATIONS_FOUND: i32 = -1_978_335_210; // 0x8A150016
 pub const EXIT_REQUIRES_ADMIN: i32 = -1_978_335_207; // 0x8A150019
@@ -18,7 +19,10 @@ pub const EXIT_UPDATE_ALL_HAS_FAILURE: i32 = -1_978_335_188; // 0x8A15002C
 pub const EXIT_PACKAGE_AGREEMENTS_NOT_ACCEPTED: i32 = -1_978_335_167; // 0x8A150041
 pub const EXIT_SOURCE_AGREEMENTS_NOT_ACCEPTED: i32 = -1_978_335_162; // 0x8A150046
 pub const EXIT_ALREADY_INSTALLED: i32 = -1_978_335_135; // 0x8A150061
+pub const EXIT_INSTALL_TECHNOLOGY_MISMATCH: i32 = -1_978_335_090; // 0x8A15008E
+pub const EXIT_PACKAGE_IN_USE: i32 = -1_978_335_070; // 0x8A1500A2
 pub const EXIT_REQUIRES_ADMIN_ALT: i32 = -1_978_335_068; // 0x8A1500A4
+pub const EXIT_WININET_INVALID_CA: i32 = -2_147_012_851; // 0x80072F0D
 
 static COL_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(Name|Id|Version|Available|Source|Match)\b").expect("valid header regex")
@@ -224,15 +228,95 @@ impl WingetCliParser {
                 requires_admin: false,
                 cancelled_by_user: false,
             },
-            EXIT_UPDATE_ALL_HAS_FAILURE => WingetExitCodeResult {
+            EXIT_UPDATE_ALL_HAS_FAILURE => {
+                let mut msg =
+                    "One or more package updates failed during batch upgrade (0x8A15002C)."
+                        .to_string();
+                if let Some(err) = stderr.map(str::trim).filter(|s| !s.is_empty()) {
+                    msg.push_str(&format!(" Detail: {err}"));
+                }
+                WingetExitCodeResult {
+                    success: false,
+                    message: msg,
+                    reboot_required: false,
+                    already_up_to_date: false,
+                    requires_admin: false,
+                    cancelled_by_user: false,
+                }
+            }
+            EXIT_INSTALLER_HASH_MISMATCH => WingetExitCodeResult {
                 success: false,
-                message: "One or more package updates failed during batch upgrade (0x8A15002C)."
-                    .into(),
+                message: format!(
+                    "{operation} for '{target}' failed: installer SHA-256 hash mismatch (0x8A150010)."
+                ),
                 reboot_required: false,
                 already_up_to_date: false,
                 requires_admin: false,
                 cancelled_by_user: false,
             },
+            EXIT_INSTALL_TECHNOLOGY_MISMATCH => {
+                let guidance = if target.eq_ignore_ascii_case("Microsoft.Edge") {
+                    "Update Edge via Edge -> Help and feedback -> About Microsoft Edge."
+                } else {
+                    "Uninstall the existing version first, then reinstall via Winget."
+                };
+                WingetExitCodeResult {
+                    success: false,
+                    message: format!(
+                        "{operation} for '{target}' blocked by installer technology mismatch (0x8A15008E). {guidance}"
+                    ),
+                    reboot_required: false,
+                    already_up_to_date: false,
+                    requires_admin: false,
+                    cancelled_by_user: false,
+                }
+            }
+            EXIT_WININET_INVALID_CA => WingetExitCodeResult {
+                success: false,
+                message: format!(
+                    "{operation} for '{target}' failed: untrusted TLS certificate authority (0x80072F0D). Install the corporate firewall/SSL inspection Root CA or check system clock."
+                ),
+                reboot_required: false,
+                already_up_to_date: false,
+                requires_admin: false,
+                cancelled_by_user: false,
+            },
+            EXIT_PACKAGE_IN_USE => WingetExitCodeResult {
+                success: false,
+                message: format!(
+                    "{operation} for '{target}' blocked because the application is currently running (0x8A1500A2)."
+                ),
+                reboot_required: false,
+                already_up_to_date: false,
+                requires_admin: false,
+                cancelled_by_user: false,
+            },
+            EXIT_MSI_IN_PROGRESS => WingetExitCodeResult {
+                success: false,
+                message: format!(
+                    "{operation} for '{target}' failed: another Windows Installer session is already in progress (exit 1618)."
+                ),
+                reboot_required: false,
+                already_up_to_date: false,
+                requires_admin: false,
+                cancelled_by_user: false,
+            },
+            EXIT_MSI_FATAL_ERROR => {
+                let mut msg = format!(
+                    "{operation} for '{target}' failed with Windows Installer fatal error (exit 1603)."
+                );
+                if let Some(err) = stderr.map(str::trim).filter(|s| !s.is_empty()) {
+                    msg.push_str(&format!(" Detail: {err}"));
+                }
+                WingetExitCodeResult {
+                    success: false,
+                    message: msg,
+                    reboot_required: false,
+                    already_up_to_date: false,
+                    requires_admin: false,
+                    cancelled_by_user: false,
+                }
+            }
             EXIT_INVALID_ARGUMENTS => WingetExitCodeResult {
                 success: false,
                 message: "Invalid command-line arguments provided to winget (0x8A150002).".into(),
@@ -265,21 +349,53 @@ impl WingetCliParser {
         exit_code == EXIT_NO_APPLICATIONS_FOUND
     }
 
-    pub fn create_install_result(
-        package_id: &str,
-        display_name: &str,
-        exit_code: i32,
-        stderr: Option<&str>,
-    ) -> AppInstallResult {
-        let parsed = Self::parse_exit_code(exit_code, "Install", display_name, stderr);
-        AppInstallResult {
-            app_id: package_id.to_string(),
-            display_name: display_name.to_string(),
-            method_used: "Winget".into(),
-            success: parsed.success,
-            message: parsed.message,
-            temp_cleaned_up: true,
+    /// Extracts concise ASCII diagnostic text from Winget output.
+    /// Winget writes most installer and matching errors to `stdout` rather than `stderr`,
+    /// mixed with carriage-return spinner and download progress lines.
+    pub fn extract_diagnostic_detail(stderr: &str, stdout: &str) -> Option<String> {
+        let mut lines: Vec<String> = Vec::new();
+        for src in [stderr, stdout] {
+            for raw in src.split(['\r', '\n']) {
+                let cleaned = sanitize_ascii(raw);
+                if cleaned.is_empty() || is_progress_or_spinner_line(&cleaned) {
+                    continue;
+                }
+                if lines.last().is_none_or(|prev| prev != &cleaned) {
+                    lines.push(cleaned);
+                }
+            }
+            if !lines.is_empty() && std::ptr::eq(src, stderr) {
+                break;
+            }
         }
+        if lines.is_empty() {
+            return None;
+        }
+        let start = lines.len().saturating_sub(2);
+        let joined = lines[start..].join(" | ");
+        let capped = if joined.len() > 260 {
+            format!("{}...", &joined[..257])
+        } else {
+            joined
+        };
+        Some(capped)
+    }
+
+    /// Parses the full untruncated package ID from `winget show` output (`Found <Name> [<Id>]`).
+    pub fn parse_show_package_id(stdout: &str) -> Option<String> {
+        for raw in stdout.split(['\r', '\n']) {
+            let trimmed = raw.trim();
+            if let Some(rest) = trimmed.strip_prefix("Found ")
+                && let Some(open) = rest.rfind('[')
+                && let Some(close) = rest[open + 1..].find(']')
+            {
+                let id = rest[open + 1..open + 1 + close].trim();
+                if !id.is_empty() && !id.ends_with('\u{2026}') {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        None
     }
 
     fn parse_table_rows(output: &str) -> Vec<std::collections::HashMap<String, String>> {
@@ -363,4 +479,23 @@ fn is_noise_line(line: &str) -> bool {
         || low.starts_with("no package found")
         || low.starts_with("no installed package found")
         || low.starts_with("no available upgrade found")
+}
+
+fn is_progress_or_spinner_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(trimmed, "-" | "\\" | "|" | "/") {
+        return true;
+    }
+    if trimmed
+        .chars()
+        .all(|c| matches!(c, '?' | '#' | '-' | '=' | ' ' | '.' | '|' | '/' | '\\'))
+    {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    (low.contains(" mb / ") || low.contains(" kb / ") || low.contains(" b / "))
+        && trimmed.contains('%')
 }

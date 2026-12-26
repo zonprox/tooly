@@ -1,6 +1,7 @@
 use std::ffi::c_void;
-use tooly_core::traits::{ElevationService, HostIdentityProvider};
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use tooly_core::traits::{ElevationRelaunchOutcome, ElevationService, HostIdentityProvider};
+use tooly_core::utilities::formatters::quote_windows_arg;
+use windows::Win32::Foundation::{ERROR_CANCELLED, HLOCAL, LocalFree};
 use windows::Win32::NetworkManagement::NetManagement::{
     LOCALGROUP_MEMBERS_INFO_1, NetApiBufferFree, NetLocalGroupGetMembers,
 };
@@ -9,12 +10,49 @@ use windows::Win32::Security::{
     AllocateAndInitializeSid, CheckTokenMembership, FreeSid, LookupAccountNameW, LookupAccountSidW,
     PSID, SID_IDENTIFIER_AUTHORITY, SID_NAME_USE,
 };
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::SystemServices::{
     DOMAIN_ALIAS_RID_ADMINS, SECURITY_BUILTIN_DOMAIN_RID,
 };
+use windows::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 const SECURITY_NT_AUTHORITY_BYTES: [u8; 6] = [0, 0, 0, 0, 0, 5];
+
+/// RAII guard ensuring COM apartment initialization for `ShellExecuteExW` is paired with `CoUninitialize`.
+struct ComStaGuard {
+    should_uninit: bool,
+}
+
+impl ComStaGuard {
+    fn acquire() -> Self {
+        // SAFETY: Initializes STA COM for shell verb dispatch; uninitialized cleanly on Drop.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Matches a successful `CoInitializeEx` call on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn to_wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 /// Native Administrator token check via Win32 `CheckTokenMembership`.
 pub struct WinElevationService;
@@ -60,6 +98,67 @@ impl ElevationService for WinElevationService {
             let ok = CheckTokenMembership(None, admin_sid, &mut is_member).is_ok();
             FreeSid(admin_sid);
             ok && is_member.as_bool()
+        }
+    }
+
+    fn relaunch_elevated(&self, args: &[String]) -> ElevationRelaunchOutcome {
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                return ElevationRelaunchOutcome::Failed(format!(
+                    "Unable to resolve current executable path: {err}"
+                ));
+            }
+        };
+
+        let mut quoted_args = Vec::with_capacity(args.len());
+        for arg in args {
+            match quote_windows_arg(arg) {
+                Ok(q) => quoted_args.push(q),
+                Err(err) => {
+                    return ElevationRelaunchOutcome::Failed(format!(
+                        "Invalid relaunch argument: {err}"
+                    ));
+                }
+            }
+        }
+        let params = quoted_args.join(" ");
+
+        let verb_w = to_wide_null("runas");
+        let file_w = to_wide_null(&exe_path.to_string_lossy());
+        let params_w = (!params.is_empty()).then(|| to_wide_null(&params));
+        let dir_w = std::env::current_dir()
+            .ok()
+            .map(|d| to_wide_null(&d.to_string_lossy()));
+
+        let _com = ComStaGuard::acquire();
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+            lpVerb: PCWSTR(verb_w.as_ptr()),
+            lpFile: PCWSTR(file_w.as_ptr()),
+            lpParameters: params_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+            lpDirectory: dir_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+
+        // SAFETY: All wide string buffers remain alive across the synchronous ShellExecuteExW call.
+        match unsafe { ShellExecuteExW(&mut sei) } {
+            Ok(()) => ElevationRelaunchOutcome::Relaunched,
+            Err(err) => {
+                if err.code() == ERROR_CANCELLED.to_hresult() {
+                    ElevationRelaunchOutcome::CancelledByUser
+                } else {
+                    ElevationRelaunchOutcome::Failed(format!(
+                        "ShellExecuteExW(runas) failed: {err}"
+                    ))
+                }
+            }
         }
     }
 }

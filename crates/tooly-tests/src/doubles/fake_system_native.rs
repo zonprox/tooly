@@ -5,8 +5,8 @@ use tooly_core::models::{
     CertExportFormat, CertStoreLocation, CertificateBackupResult, TelemetrySnapshot,
 };
 use tooly_core::traits::{
-    CertificateService, ElevationService, FileSystemService, HostIdentityProvider,
-    PrinterNativeService, SystemTelemetryService,
+    CertificateService, ElevationRelaunchOutcome, ElevationService, FileSystemService,
+    HostIdentityProvider, PrinterNativeService, SystemTelemetryService,
 };
 use tooly_core::{BoxFuture, Result};
 use zeroize::Zeroizing;
@@ -143,23 +143,40 @@ impl PrinterNativeService for FakePrinterNative {
 
 pub struct FakeElevation {
     elevated: Mutex<bool>,
+    relaunch_outcome: Mutex<ElevationRelaunchOutcome>,
+    relaunch_calls: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeElevation {
     pub fn new(elevated: bool) -> Self {
         Self {
             elevated: Mutex::new(elevated),
+            relaunch_outcome: Mutex::new(ElevationRelaunchOutcome::Relaunched),
+            relaunch_calls: Mutex::new(Vec::new()),
         }
     }
 
     pub fn set_elevated(&self, val: bool) {
         *self.elevated.lock() = val;
     }
+
+    pub fn set_relaunch_outcome(&self, outcome: ElevationRelaunchOutcome) {
+        *self.relaunch_outcome.lock() = outcome;
+    }
+
+    pub fn relaunch_calls(&self) -> Vec<Vec<String>> {
+        self.relaunch_calls.lock().clone()
+    }
 }
 
 impl ElevationService for FakeElevation {
     fn is_elevated(&self) -> bool {
         *self.elevated.lock()
+    }
+
+    fn relaunch_elevated(&self, args: &[String]) -> ElevationRelaunchOutcome {
+        self.relaunch_calls.lock().push(args.to_vec());
+        self.relaunch_outcome.lock().clone()
     }
 }
 

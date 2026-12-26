@@ -179,20 +179,47 @@ impl ProcessRunner for WinProcessRunner {
                 return Err(ToolyError::Cancelled);
             }
 
-            let mut cmd = Command::new(file_name);
-            cmd.raw_arg(arguments)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            if let Some(cwd) = working_dir.filter(|s| !s.trim().is_empty()) {
-                cmd.current_dir(cwd);
-            }
+            let spawn_cmd = |exe: &str| {
+                let mut cmd = Command::new(exe);
+                cmd.raw_arg(arguments)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                if let Some(cwd) = working_dir.filter(|s| !s.trim().is_empty()) {
+                    cmd.current_dir(cwd);
+                }
+                cmd.spawn()
+            };
 
-            let mut child = cmd.spawn().map_err(|e| {
-                ToolyError::Process(format!("Failed to launch '{file_name} {arguments}': {e}"))
-            })?;
+            let mut child = match spawn_cmd(file_name) {
+                Ok(child) => child,
+                Err(first_err)
+                    if file_name.eq_ignore_ascii_case("winget.exe")
+                        && matches!(
+                            first_err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    if let Some(alt_winget) = resolve_elevated_winget_exe() {
+                        spawn_cmd(&alt_winget).map_err(|e| {
+                            ToolyError::Process(format!(
+                                "Failed to launch '{alt_winget} {arguments}': {e}"
+                            ))
+                        })?
+                    } else {
+                        return Err(ToolyError::Process(format!(
+                            "Failed to launch '{file_name} {arguments}': {first_err}"
+                        )));
+                    }
+                }
+                Err(e) => {
+                    return Err(ToolyError::Process(format!(
+                        "Failed to launch '{file_name} {arguments}': {e}"
+                    )));
+                }
+            };
 
             // Attach child to a KILL_ON_JOB_CLOSE Job Object so cancel/timeout cleans entire tree
             let job = child.id().and_then(Self::create_kill_on_close_job);
@@ -429,6 +456,39 @@ fn strip_exe(name: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+fn resolve_elevated_winget_exe() -> Option<String> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let alias = Path::new(&local)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("winget.exe");
+        if alias.is_file() {
+            return Some(alias.to_string_lossy().into_owned());
+        }
+    }
+
+    let win_apps = Path::new(r"C:\Program Files\WindowsApps");
+    let entries = std::fs::read_dir(win_apps).ok()?;
+    let mut candidates: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let low = name.to_ascii_lowercase();
+            if low.starts_with("microsoft.desktopappinstaller_")
+                && low.ends_with("_x64__8wekyb3d8bbwe")
+            {
+                let exe = entry.path().join("winget.exe");
+                if exe.is_file() {
+                    return Some(exe.to_string_lossy().into_owned());
+                }
+            }
+            None
+        })
+        .collect();
+    candidates.sort();
+    candidates.pop()
 }
 
 fn decode_console_bytes(bytes: &[u8]) -> String {

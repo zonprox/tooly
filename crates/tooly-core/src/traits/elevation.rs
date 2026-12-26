@@ -1,5 +1,16 @@
 use crate::Result;
 
+/// Result of attempting to relaunch the current executable with Administrator privileges via UAC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElevationRelaunchOutcome {
+    /// Elevated child process was successfully spawned via Windows UAC (`runas`).
+    Relaunched,
+    /// User declined the Windows UAC consent prompt (`ERROR_CANCELLED`).
+    CancelledByUser,
+    /// Elevation could not be initiated due to an OS or configuration error.
+    Failed(String),
+}
+
 pub trait ElevationService: Send + Sync {
     fn is_elevated(&self) -> bool;
 
@@ -16,5 +27,11 @@ pub trait ElevationService: Send + Sync {
                 operation_name.to_string(),
             ))
         }
+    }
+
+    fn relaunch_elevated(&self, _args: &[String]) -> ElevationRelaunchOutcome {
+        ElevationRelaunchOutcome::Failed(
+            "Automatic elevation is not supported on this host.".into(),
+        )
     }
 }

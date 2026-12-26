@@ -3,8 +3,8 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tooly_core::diagnostics::DiagnosticsEngine;
 use tooly_core::domains::{
-    BackupService, IdentityService, NetworkOrchestrator, OfficeService, OutlookService,
-    PackageService, PrinterService, SystemHealthService, TuningService,
+    BackupService, IdentityService, NetworkOrchestrator, OfficeC2rService, OfficeService,
+    OutlookService, PackageService, PrinterService, SystemHealthService, TuningService,
 };
 use tooly_core::safety::{AtomicRegistryService, ElevationGuard, ProcessLockGuard, ResourceGuard};
 use tooly_core::traits::{
@@ -34,6 +34,7 @@ pub struct AppServices {
     pub net_orch: Arc<NetworkOrchestrator>,
     pub printers: Arc<PrinterService>,
     pub office: Arc<OfficeService>,
+    pub office_c2r: Arc<OfficeC2rService>,
     pub outlook: Arc<OutlookService>,
     pub tuning: Arc<TuningService>,
     pub packages: Arc<PackageService>,
@@ -131,6 +132,18 @@ impl AppServices {
             Some(logger.clone()),
         ));
 
+        let office_c2r = Arc::new(OfficeC2rService::new(
+            runner.clone(),
+            fs.clone(),
+            registry.clone(),
+            atomic_registry.clone(),
+            lock_guard.clone(),
+            resource_guard.clone(),
+            network.clone(),
+            Some(wmi.clone()),
+            Some(logger.clone()),
+        ));
+
         let outlook = Arc::new(OutlookService::new(
             registry.clone(),
             atomic_registry.clone(),
@@ -205,6 +218,7 @@ impl AppServices {
             net_orch,
             printers,
             office,
+            office_c2r,
             outlook,
             tuning,
             packages,

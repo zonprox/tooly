@@ -3,7 +3,8 @@ use crate::domains::{
     SystemHealthService,
 };
 use crate::models::{
-    DiagnosticFinding, FindingSeverity, RecommendedAction, TelemetrySnapshot, WorkspaceDomain,
+    DiagnosticFinding, FindingSeverity, LocalAccountItem, RecommendedAction, SpoolerServiceStatus,
+    TelemetrySnapshot, WingetStatus, WingetUpdateItem, WorkspaceDomain,
 };
 use crate::utilities::formatters::format_bytes;
 use std::sync::Arc;
@@ -55,6 +56,26 @@ impl DiagnosticsEngine {
             self.identity.get_local_accounts(ct),
         );
 
+        let updates = updates_res.unwrap_or_default();
+        self.evaluate_from_probes(
+            telemetry,
+            &spooler_status,
+            &winget_status,
+            &updates,
+            &local_accounts,
+        )
+    }
+
+    /// Evaluates endpoint findings using pre-fetched probe results so startup triage
+    /// never launches duplicate concurrent `winget.exe` / service queries.
+    pub fn evaluate_from_probes(
+        &self,
+        telemetry: &TelemetrySnapshot,
+        spooler_status: &SpoolerServiceStatus,
+        winget_status: &WingetStatus,
+        updates: &[WingetUpdateItem],
+        local_accounts: &[LocalAccountItem],
+    ) -> Vec<DiagnosticFinding> {
         let pnp_audit = self.printers.audit_point_and_print_policy();
         let mapi_stores = self.outlook.discover_data_files();
         let excel_gdi = self.office.audit_and_mitigate_gdi_leaks(5000, 8000, false);
@@ -181,13 +202,11 @@ impl DiagnosticsEngine {
                 severity: FindingSeverity::Warning,
                 domain: WorkspaceDomain::Apps,
                 title: "Windows Package Manager (Winget) needs repair".into(),
-                detail: winget_status.message,
+                detail: winget_status.message.clone(),
                 action_label: Some("Repair Winget".into()),
                 recommended_action: Some(RecommendedAction::RepairWinget),
             });
-        } else if let Ok(updates) = updates_res
-            && !updates.is_empty()
-        {
+        } else if !updates.is_empty() {
             findings.push(DiagnosticFinding {
                 id: "winget_updates".into(),
                 severity: FindingSeverity::Info,

@@ -180,6 +180,7 @@ pub struct PrinterJobInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct PrinterErrorCatalogEntry {
     pub code: &'static str,
+    pub role: PrinterRemediationRole,
     pub symptom: &'static str,
     pub summary: &'static str,
 }

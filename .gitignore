@@ -1,26 +1,35 @@
-# Rust / Cargo build outputs
+# Rust / Cargo build outputs and profiling artifacts
 /target/
 **/*.rs.bk
 *.pdb
 *.dSYM/
+*.profraw
+*.profdata
+*.lcov
+flamegraph.svg
 
-# Packaging and binary distribution artifacts
+# Packaging, installer, and binary distribution artifacts
 /dist/
 /out/
+/Output/
 /artifacts/
 *.exe
 *.msi
 *.zip
 *.7z
 *.tar.gz
+SHA256SUMS.txt
+RELEASE_BODY.md
 
 # Runtime logs, registry snapshots, backups, and diagnostics
-/Logs/
-/Backups/
+**/Logs/
+**/Backups/
 /TestResults/
 *.log
 *.tmp
 *.bak
+*.orig
+*.rej
 *.reg
 *.dmp
 *.sha256
@@ -36,10 +45,13 @@ tooly_Backup_Manifest.json
 *.key
 *.pem
 
-# IDE, editor, and OS metadata
+# IDE, editor, agent, and OS metadata
 .vscode/
 .idea/
 .vs/
+.claude/
+.cursor/
+.gemini/
 *.suo
 *.user
 *.swp

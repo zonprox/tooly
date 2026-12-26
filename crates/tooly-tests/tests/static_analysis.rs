@@ -93,3 +93,60 @@ fn zero_legacy_csharp_or_itoolkit_residue_in_codebase() {
 
     assert!(!root.join("IToolkit.sln").exists());
 }
+
+#[test]
+fn no_synchronous_rfd_file_dialogs_outside_off_thread_shell_helper() {
+    let app_src = repo_root().join("crates").join("tooly-app").join("src");
+    let mut files = Vec::new();
+    walk_source_files(&app_src, &mut files);
+
+    for file in files {
+        let rel = file.strip_prefix(&app_src).unwrap().to_string_lossy();
+        if rel.ends_with("shell.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("rfd::FileDialog"),
+            "Direct synchronous rfd::FileDialog found in {rel}; route through ToolyWorkbench::pick_path_async to prevent GPUI RefCell re-entrancy panics"
+        );
+    }
+}
+
+#[test]
+fn titlebar_controls_stop_mouse_down_propagation_and_log_streams_do_not_resubscribe() {
+    let app_src = repo_root().join("crates").join("tooly-app").join("src");
+    let shell = fs::read_to_string(app_src.join("ui").join("shell.rs")).unwrap();
+    assert!(
+        shell.contains("on_any_mouse_down") && shell.contains("cx.stop_propagation()"),
+        "Interactive controls inside TitleBar must stop MouseDown propagation so Windows HTCAPTION does not swallow clicks"
+    );
+
+    let mut files = Vec::new();
+    walk_source_files(&app_src, &mut files);
+    for file in files {
+        let rel = file.strip_prefix(&app_src).unwrap().to_string_lossy();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains(".resubscribe()"),
+            "Found broadcast `.resubscribe()` in {rel}; resubscribing inside a loop silently drops activity log entries"
+        );
+    }
+}
+
+#[test]
+fn no_dead_code_allow_suppressions_in_production_crates() {
+    let crates_root = repo_root().join("crates");
+    for crate_name in ["tooly-core", "tooly-win", "tooly-app"] {
+        let mut files = Vec::new();
+        walk_source_files(&crates_root.join(crate_name).join("src"), &mut files);
+        for file in files {
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(
+                !text.contains("allow(dead_code)"),
+                "Dead-code suppression found in {}; remove unused code instead of silencing warnings",
+                file.display()
+            );
+        }
+    }
+}

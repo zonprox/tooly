@@ -158,6 +158,31 @@ pub struct AppCatalogItem {
     pub conflicting_processes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AppVersionState {
+    UpdateAvailable,
+    NotInstalled,
+    UpToDate,
+}
+
+impl AppVersionState {
+    pub const fn sort_rank(self) -> u8 {
+        match self {
+            Self::UpdateAvailable => 0,
+            Self::NotInstalled => 1,
+            Self::UpToDate => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogAppStatus {
+    pub app_id: String,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub state: AppVersionState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppInstallResult {
     pub app_id: String,
@@ -224,4 +249,308 @@ pub struct WingetExitCodeResult {
     pub already_up_to_date: bool,
     pub requires_admin: bool,
     pub cancelled_by_user: bool,
+}
+
+// ---- Office Click-to-Run (C2R) Deployment & Clean Uninstall ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OfficeArchitecture {
+    X64,
+    X86,
+}
+
+impl OfficeArchitecture {
+    pub const fn odt_edition(self) -> &'static str {
+        match self {
+            Self::X64 => "64",
+            Self::X86 => "32",
+        }
+    }
+
+    pub const fn platform_tag(self) -> &'static str {
+        match self {
+            Self::X64 => "x64",
+            Self::X86 => "x86",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::X64 => "64-bit (x64)",
+            Self::X86 => "32-bit (x86)",
+        }
+    }
+
+    pub fn from_platform(val: &str) -> Option<Self> {
+        let low = val.trim().to_ascii_lowercase();
+        if low.contains("64") {
+            Some(Self::X64)
+        } else if low.contains("86") || low.contains("32") {
+            Some(Self::X86)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OfficeUpdateChannel {
+    Current,
+    MonthlyEnterprise,
+    SemiAnnual,
+    CurrentPreview,
+    BetaChannel,
+    PerpetualVL2024,
+    PerpetualVL2021,
+    PerpetualVL2019,
+}
+
+impl OfficeUpdateChannel {
+    pub const ALL: &'static [Self] = &[
+        Self::Current,
+        Self::MonthlyEnterprise,
+        Self::SemiAnnual,
+        Self::PerpetualVL2024,
+        Self::PerpetualVL2021,
+        Self::PerpetualVL2019,
+        Self::CurrentPreview,
+        Self::BetaChannel,
+    ];
+
+    pub const fn channel_id(self) -> &'static str {
+        match self {
+            Self::Current => "Current",
+            Self::MonthlyEnterprise => "MonthlyEnterprise",
+            Self::SemiAnnual => "SemiAnnual",
+            Self::CurrentPreview => "CurrentPreview",
+            Self::BetaChannel => "BetaChannel",
+            Self::PerpetualVL2024 => "PerpetualVL2024",
+            Self::PerpetualVL2021 => "PerpetualVL2021",
+            Self::PerpetualVL2019 => "PerpetualVL2019",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Current => "Current Channel",
+            Self::MonthlyEnterprise => "Monthly Enterprise",
+            Self::SemiAnnual => "Semi-Annual Enterprise",
+            Self::CurrentPreview => "Current (Preview)",
+            Self::BetaChannel => "Beta Channel",
+            Self::PerpetualVL2024 => "2024 Perpetual VL",
+            Self::PerpetualVL2021 => "2021 Perpetual VL",
+            Self::PerpetualVL2019 => "2019 Perpetual VL",
+        }
+    }
+
+    pub const fn ffn_guid(self) -> &'static str {
+        match self {
+            Self::Current => "492350f6-3a01-4f97-b9c0-c7c6ddf67d60",
+            Self::MonthlyEnterprise => "55336b82-a18d-4dd6-b5f6-9e5095c314a6",
+            Self::SemiAnnual => "7ffbc6bf-bc32-4f92-8982-f9dd17fd3114",
+            Self::CurrentPreview => "64256afe-f5d9-4f86-8936-8840a6a4f5be",
+            Self::BetaChannel => "5440fd1f-7ecb-4221-8110-145efaa6372f",
+            Self::PerpetualVL2024 => "7983bac0-e531-40cf-be00-fd24fe66619c",
+            Self::PerpetualVL2021 => "5030841d-c919-4594-8d2d-84ae4f96e58e",
+            Self::PerpetualVL2019 => "f2e724c1-748f-4b47-8fb8-8e0d210e9208",
+        }
+    }
+
+    pub const fn is_perpetual(self) -> bool {
+        matches!(
+            self,
+            Self::PerpetualVL2024 | Self::PerpetualVL2021 | Self::PerpetualVL2019
+        )
+    }
+
+    pub fn from_cdn_url(url: &str) -> Option<Self> {
+        let low = url.to_ascii_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|c| low.contains(c.ffn_guid()))
+    }
+
+    pub fn from_channel_id(id: &str) -> Option<Self> {
+        let trimmed = id.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|c| c.channel_id().eq_ignore_ascii_case(trimmed))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OfficeProductFamily {
+    Microsoft365,
+    Office2024,
+    Office2021,
+    Office2019,
+    Office2016,
+    Visio,
+    Project,
+}
+
+impl OfficeProductFamily {
+    pub const SUITE_FAMILIES: &'static [Self] = &[
+        Self::Microsoft365,
+        Self::Office2024,
+        Self::Office2021,
+        Self::Office2019,
+        Self::Office2016,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Microsoft365 => "M365",
+            Self::Office2024 => "2024",
+            Self::Office2021 => "2021",
+            Self::Office2019 => "2019",
+            Self::Office2016 => "2016",
+            Self::Visio => "Visio",
+            Self::Project => "Project",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfficeProductDef {
+    pub product_id: &'static str,
+    pub display_name: &'static str,
+    pub family: OfficeProductFamily,
+    pub is_volume: bool,
+    pub is_addon: bool,
+    pub required_channel: Option<OfficeUpdateChannel>,
+    pub included_apps: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficeC2rInventory {
+    pub installed_products: Vec<String>,
+    pub version: Option<String>,
+    pub architecture: Option<OfficeArchitecture>,
+    pub channel: Option<OfficeUpdateChannel>,
+    pub channel_raw: Option<String>,
+    pub languages: Vec<String>,
+    pub msi_products: Vec<String>,
+    pub store_appx_packages: Vec<String>,
+    pub click_to_run_present: bool,
+}
+
+impl OfficeC2rInventory {
+    pub fn is_any_office_installed(&self) -> bool {
+        self.click_to_run_present
+            || !self.installed_products.is_empty()
+            || !self.msi_products.is_empty()
+            || !self.store_appx_packages.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficeInstallConfig {
+    pub primary_product_id: String,
+    pub addon_product_ids: Vec<String>,
+    pub architecture: OfficeArchitecture,
+    pub migrate_arch: bool,
+    pub channel: OfficeUpdateChannel,
+    pub languages: Vec<String>,
+    pub excluded_apps: Vec<String>,
+    pub remove_msi: bool,
+    pub auto_updates: bool,
+    pub silent_display: bool,
+    pub allow_cdn_fallback: bool,
+    pub download_first: bool,
+    pub local_source_path: Option<String>,
+    pub create_shortcuts: bool,
+}
+
+impl Default for OfficeInstallConfig {
+    fn default() -> Self {
+        Self {
+            primary_product_id: "O365ProPlusRetail".into(),
+            addon_product_ids: Vec::new(),
+            architecture: OfficeArchitecture::X64,
+            migrate_arch: false,
+            channel: OfficeUpdateChannel::Current,
+            languages: vec!["en-us".into()],
+            excluded_apps: vec![
+                "Access".into(),
+                "Groove".into(),
+                "Lync".into(),
+                "M365Companion".into(),
+                "OneDrive".into(),
+                "OutlookForWindows".into(),
+                "Publisher".into(),
+                "Teams".into(),
+            ],
+            remove_msi: true,
+            auto_updates: true,
+            silent_display: false,
+            allow_cdn_fallback: true,
+            download_first: false,
+            local_source_path: None,
+            create_shortcuts: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OfficeValidationSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficeValidationIssue {
+    pub severity: OfficeValidationSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfficeDeployResult {
+    pub success: bool,
+    pub exit_code: i32,
+    pub method_used: String,
+    pub xml_generated: String,
+    pub temp_cleaned_up: bool,
+    pub shortcuts_created: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficeCleanUninstallOptions {
+    pub force_scrub_only: bool,
+    pub remove_msi: bool,
+    pub remove_store_appx: bool,
+    pub clear_activation_licenses: bool,
+    pub reset_identity_and_user_settings: bool,
+}
+
+impl Default for OfficeCleanUninstallOptions {
+    fn default() -> Self {
+        Self {
+            force_scrub_only: false,
+            remove_msi: true,
+            remove_store_appx: true,
+            clear_activation_licenses: false,
+            reset_identity_and_user_settings: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfficeCleanUninstallResult {
+    pub odt_uninstall_attempted: bool,
+    pub odt_uninstall_succeeded: bool,
+    pub processes_terminated: usize,
+    pub services_cleaned: usize,
+    pub tasks_removed: usize,
+    pub registry_cleaned: bool,
+    pub uninstall_entries_removed: usize,
+    pub store_appx_removed: usize,
+    pub licenses_cleared: usize,
+    pub files_deleted: usize,
+    pub backup_paths: Vec<String>,
+    pub success: bool,
+    pub message: String,
 }

@@ -1,10 +1,13 @@
 use crate::domains::apps::tuning::TuningService;
-use crate::domains::apps::winget_parser::WingetCliParser;
-use crate::models::{
-    AppCatalogItem, AppInstallMode, AppInstallResult, ProcessExecutionResult, WingetInstalledApp,
-    WingetPackage, WingetStatus, WingetUpdateItem,
+use crate::domains::apps::winget_parser::{
+    EXIT_ALREADY_INSTALLED, EXIT_MULTIPLE_APPLICATIONS_FOUND, EXIT_REBOOT_REQUIRED, EXIT_SUCCESS,
+    WingetCliParser,
 };
-use crate::safety::ProcessLockGuard;
+use crate::models::{
+    AppCatalogItem, AppInstallMode, AppInstallResult, AppVersionState, CatalogAppStatus,
+    ProcessExecutionResult, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
+};
+use crate::safety::{ProcessLockGuard, ProcessRestartGuard};
 use crate::traits::{
     ActivityLogger, FileSystemService, NetworkService, ProcessRunner, RegistryService,
 };
@@ -76,7 +79,8 @@ impl PackageService {
             .find(|a| a.app_id.eq_ignore_ascii_case(app_id.trim()))
     }
 
-    /// Resolves direct `.exe` / `.zip` download URLs, scraping official download pages when needed.
+    /// Resolves direct `.exe` / `.msi` / `.zip` download URLs, scraping official download pages when needed.
+    /// Returns `None` instead of a webpage URL if scraping fails on an HTML landing page.
     pub async fn resolve_download_url(
         &self,
         app: &AppCatalogItem,
@@ -87,7 +91,8 @@ impl PackageService {
             return None;
         }
         let path_part = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
-        if path_part.ends_with(".exe") || path_part.ends_with(".zip") {
+        if path_part.ends_with(".exe") || path_part.ends_with(".msi") || path_part.ends_with(".zip")
+        {
             return Some(url.to_string());
         }
 
@@ -100,15 +105,43 @@ impl PackageService {
             _ => return Some(url.to_string()),
         };
 
-        if let Ok(html) = self.network.download_string(url, ct.clone()).await
-            && let Ok(re) = Regex::new(pattern)
-            && let Some(caps) = re.captures(&html)
-            && let Some(href) = caps.get(1).map(|m| m.as_str())
-        {
-            return Some(resolve_relative_url(url, href));
+        match self.network.download_string(url, ct.clone()).await {
+            Ok(html) => {
+                if let Ok(re) = Regex::new(pattern)
+                    && let Some(caps) = re.captures(&html)
+                    && let Some(href) = caps.get(1).map(|m| m.as_str())
+                {
+                    return Some(resolve_relative_url(url, href));
+                }
+                if app.app_id.eq_ignore_ascii_case("ultravnc")
+                    && let Some(uvnc_url) = resolve_ultravnc_release_url(&html)
+                {
+                    return Some(uvnc_url);
+                }
+                if let Some(l) = &self.logger {
+                    l.error(
+                        "PackageService",
+                        format!(
+                            "Failed to extract installer download link for '{}' from '{url}'.",
+                            app.display_name
+                        ),
+                    );
+                }
+                None
+            }
+            Err(err) => {
+                if let Some(l) = &self.logger {
+                    l.error(
+                        "PackageService",
+                        format!(
+                            "Failed fetching download page '{url}' for '{}': {err}",
+                            app.display_name
+                        ),
+                    );
+                }
+                None
+            }
         }
-
-        Some(url.to_string())
     }
 
     pub async fn install_application(
@@ -118,15 +151,26 @@ impl PackageService {
         ct: &CancellationToken,
     ) -> AppInstallResult {
         let Some(app) = self.get_app(app_id).cloned() else {
+            let msg = format!("Application '{app_id}' not found in enterprise catalog.");
+            if let Some(l) = &self.logger {
+                l.error("PackageService", &msg);
+            }
             return AppInstallResult {
                 app_id: app_id.to_string(),
                 display_name: app_id.to_string(),
                 method_used: "None".into(),
                 success: false,
-                message: format!("Application '{app_id}' not found in enterprise catalog."),
+                message: msg,
                 temp_cleaned_up: false,
             };
         };
+
+        if let Some(l) = &self.logger {
+            l.info(
+                "PackageService",
+                format!("Installing '{}'...", app.display_name),
+            );
+        }
 
         let proc_refs: Vec<&str> = app
             .conflicting_processes
@@ -144,42 +188,96 @@ impl PackageService {
                 "install --id {} --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity",
                 format_package_id_arg(winget_id)
             );
-            if let Ok(res) = self
+            match self
                 .runner
                 .run_async("winget.exe", &args, None, INSTALL_TIMEOUT, ct.clone())
                 .await
-                && (res.exit_code == 0 || res.exit_code == 3010 || res.exit_code == -1_978_335_135)
             {
-                self.apply_post_install(&app, None, create_shortcuts, ct)
-                    .await;
-                return AppInstallResult {
-                    app_id: app.app_id,
-                    display_name: app.display_name,
-                    method_used: "Winget".into(),
-                    success: true,
-                    message: "Installed via Winget.".into(),
-                    temp_cleaned_up: true,
-                };
-            }
-            if let Some(l) = &self.logger {
-                l.warn(
-                    "PackageService",
-                    format!(
-                        "Winget failed for '{}'; falling back to direct download.",
-                        app.display_name
-                    ),
-                );
+                Ok(res)
+                    if res.exit_code == EXIT_SUCCESS
+                        || res.exit_code == EXIT_REBOOT_REQUIRED
+                        || res.exit_code == EXIT_ALREADY_INSTALLED =>
+                {
+                    let detail =
+                        WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout);
+                    let parsed = WingetCliParser::parse_exit_code(
+                        res.exit_code,
+                        "Install",
+                        &app.display_name,
+                        detail.as_deref(),
+                    );
+                    self.apply_post_install(&app, None, create_shortcuts, ct)
+                        .await;
+                    if let Some(l) = &self.logger {
+                        l.success("PackageService", &parsed.message);
+                    }
+                    return AppInstallResult {
+                        app_id: app.app_id,
+                        display_name: app.display_name,
+                        method_used: "Winget".into(),
+                        success: true,
+                        message: parsed.message,
+                        temp_cleaned_up: true,
+                    };
+                }
+                Ok(res) => {
+                    let detail =
+                        WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout);
+                    if let Some(l) = &self.logger {
+                        l.warn(
+                            "PackageService",
+                            format!(
+                                "Winget install failed for '{}' (exit 0x{:08X}{}); falling back to direct download.",
+                                app.display_name,
+                                res.exit_code as u32,
+                                detail
+                                    .as_deref()
+                                    .map(|d| format!(": {d}"))
+                                    .unwrap_or_default()
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(l) = &self.logger {
+                        l.warn(
+                            "PackageService",
+                            format!(
+                                "Winget install errored for '{}' ({err}); falling back to direct download.",
+                                app.display_name
+                            ),
+                        );
+                    }
+                }
             }
         }
 
-        let Some(download_url) = self.resolve_download_url(&app, ct).await else {
+        self.install_via_direct_download(&app, create_shortcuts, &mut restart_guard, ct)
+            .await
+    }
+
+    async fn install_via_direct_download(
+        &self,
+        app: &AppCatalogItem,
+        create_shortcuts: bool,
+        restart_guard: &mut ProcessRestartGuard<'_>,
+        ct: &CancellationToken,
+    ) -> AppInstallResult {
+        let Some(download_url) = self.resolve_download_url(app, ct).await else {
             restart_guard.disarm();
+            let msg = format!(
+                "Could not resolve a direct installer download URL for '{}'.",
+                app.display_name
+            );
+            if let Some(l) = &self.logger {
+                l.error("PackageService", &msg);
+            }
             return AppInstallResult {
-                app_id: app.app_id,
-                display_name: app.display_name,
+                app_id: app.app_id.clone(),
+                display_name: app.display_name.clone(),
                 method_used: "DirectDownload".into(),
                 success: false,
-                message: "Could not resolve download URL.".into(),
+                message: msg,
                 temp_cleaned_up: true,
             };
         };
@@ -205,12 +303,16 @@ impl PackageService {
             {
                 restart_guard.disarm();
                 drop(_cleanup);
+                let msg = format!("Download failed from '{download_url}': {err}");
+                if let Some(l) = &self.logger {
+                    l.error("PackageService", format!("{}: {msg}", app.display_name));
+                }
                 return AppInstallResult {
-                    app_id: app.app_id,
-                    display_name: app.display_name,
+                    app_id: app.app_id.clone(),
+                    display_name: app.display_name.clone(),
                     method_used: "ArchiveExtract".into(),
                     success: false,
-                    message: format!("Download failed: {err}"),
+                    message: msg,
                     temp_cleaned_up: !self.fs.file_exists(&temp_zip),
                 };
             }
@@ -223,25 +325,33 @@ impl PackageService {
             match extract_res {
                 Ok(()) => {
                     let exe_path = format!("{target_dir}\\UniKeyNT.exe");
-                    self.apply_post_install(&app, Some(&exe_path), create_shortcuts, ct)
+                    self.apply_post_install(app, Some(&exe_path), create_shortcuts, ct)
                         .await;
+                    let msg = format!("Extracted archive to '{target_dir}'.");
+                    if let Some(l) = &self.logger {
+                        l.success("PackageService", format!("{}: {msg}", app.display_name));
+                    }
                     AppInstallResult {
-                        app_id: app.app_id,
-                        display_name: app.display_name,
+                        app_id: app.app_id.clone(),
+                        display_name: app.display_name.clone(),
                         method_used: "ArchiveExtract".into(),
                         success: true,
-                        message: format!("Extracted archive to '{target_dir}'."),
+                        message: msg,
                         temp_cleaned_up: cleaned,
                     }
                 }
                 Err(err) => {
                     restart_guard.disarm();
+                    let msg = format!("Archive extraction failed: {err}");
+                    if let Some(l) = &self.logger {
+                        l.error("PackageService", format!("{}: {msg}", app.display_name));
+                    }
                     AppInstallResult {
-                        app_id: app.app_id,
-                        display_name: app.display_name,
+                        app_id: app.app_id.clone(),
+                        display_name: app.display_name.clone(),
                         method_used: "ArchiveExtract".into(),
                         success: false,
-                        message: format!("Archive extraction failed: {err}"),
+                        message: msg,
                         temp_cleaned_up: cleaned,
                     }
                 }
@@ -264,12 +374,16 @@ impl PackageService {
             {
                 restart_guard.disarm();
                 drop(_cleanup);
+                let msg = format!("Download failed from '{download_url}': {err}");
+                if let Some(l) = &self.logger {
+                    l.error("PackageService", format!("{}: {msg}", app.display_name));
+                }
                 return AppInstallResult {
-                    app_id: app.app_id,
-                    display_name: app.display_name,
+                    app_id: app.app_id.clone(),
+                    display_name: app.display_name.clone(),
                     method_used: "DirectDownload".into(),
                     success: false,
-                    message: format!("Download failed: {err}"),
+                    message: msg,
                     temp_cleaned_up: !self.fs.file_exists(&temp_exe),
                 };
             }
@@ -288,37 +402,62 @@ impl PackageService {
             let cleaned = !self.fs.file_exists(&temp_exe);
 
             match exec {
-                Ok(res) if res.exit_code == 0 || res.exit_code == 3010 => {
-                    self.apply_post_install(&app, None, create_shortcuts, ct)
+                Ok(res)
+                    if res.exit_code == EXIT_SUCCESS || res.exit_code == EXIT_REBOOT_REQUIRED =>
+                {
+                    self.apply_post_install(app, None, create_shortcuts, ct)
                         .await;
+                    let msg = if res.exit_code == EXIT_REBOOT_REQUIRED {
+                        "Installed silently via direct download (reboot required).".to_string()
+                    } else {
+                        "Installed silently via direct download.".to_string()
+                    };
+                    if let Some(l) = &self.logger {
+                        l.success("PackageService", format!("{}: {msg}", app.display_name));
+                    }
                     AppInstallResult {
-                        app_id: app.app_id,
-                        display_name: app.display_name,
+                        app_id: app.app_id.clone(),
+                        display_name: app.display_name.clone(),
                         method_used: "DirectDownload".into(),
                         success: true,
-                        message: "Installed silently via direct download.".into(),
+                        message: msg,
                         temp_cleaned_up: cleaned,
                     }
                 }
                 Ok(res) => {
                     restart_guard.disarm();
+                    let detail =
+                        WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout);
+                    let msg = match detail {
+                        Some(d) => {
+                            format!("Installer failed with exit code {}: {d}", res.exit_code)
+                        }
+                        None => format!("Installer failed with exit code {}.", res.exit_code),
+                    };
+                    if let Some(l) = &self.logger {
+                        l.error("PackageService", format!("{}: {msg}", app.display_name));
+                    }
                     AppInstallResult {
-                        app_id: app.app_id,
-                        display_name: app.display_name,
+                        app_id: app.app_id.clone(),
+                        display_name: app.display_name.clone(),
                         method_used: "DirectDownload".into(),
                         success: false,
-                        message: format!("Installer failed with exit code {}.", res.exit_code),
+                        message: msg,
                         temp_cleaned_up: cleaned,
                     }
                 }
                 Err(err) => {
                     restart_guard.disarm();
+                    let msg = format!("Installer error: {err}");
+                    if let Some(l) = &self.logger {
+                        l.error("PackageService", format!("{}: {msg}", app.display_name));
+                    }
                     AppInstallResult {
-                        app_id: app.app_id,
-                        display_name: app.display_name,
+                        app_id: app.app_id.clone(),
+                        display_name: app.display_name.clone(),
                         method_used: "DirectDownload".into(),
                         success: false,
-                        message: format!("Installer error: {err}"),
+                        message: msg,
                         temp_cleaned_up: cleaned,
                     }
                 }
@@ -326,10 +465,284 @@ impl PackageService {
         }
     }
 
+    /// Upgrades an enterprise catalog app:
+    /// 1. Closes conflicting processes via `ProcessLockGuard` with RAII auto-restart.
+    /// 2. Runs `winget upgrade` when supported.
+    /// 3. On Winget upgrade failure, falls back directly to direct download (bypassing
+    ///    `winget install`, which would return false-success `EXIT_ALREADY_INSTALLED`).
+    pub async fn upgrade_catalog_app(
+        &self,
+        app_id: &str,
+        create_shortcuts: bool,
+        ct: &CancellationToken,
+    ) -> AppInstallResult {
+        let Some(app) = self.get_app(app_id).cloned() else {
+            let msg = format!("Application '{app_id}' not found in enterprise catalog.");
+            if let Some(l) = &self.logger {
+                l.error("PackageService", &msg);
+            }
+            return AppInstallResult {
+                app_id: app_id.to_string(),
+                display_name: app_id.to_string(),
+                method_used: "None".into(),
+                success: false,
+                message: msg,
+                temp_cleaned_up: false,
+            };
+        };
+
+        if let Some(l) = &self.logger {
+            l.info(
+                "PackageService",
+                format!("Upgrading '{}'...", app.display_name),
+            );
+        }
+
+        let proc_refs: Vec<&str> = app
+            .conflicting_processes
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (_closed, mut restart_guard) = self
+            .lock_guard
+            .acquire_restart_guard(&proc_refs, Some(Duration::from_secs(3)), true, ct)
+            .await;
+
+        if let Some(winget_id) = &app.winget_id {
+            match self.upgrade_winget_package_raw(winget_id, ct).await {
+                Ok(res) if res.success => {
+                    self.apply_post_install(&app, None, create_shortcuts, ct)
+                        .await;
+                    return AppInstallResult {
+                        app_id: app.app_id,
+                        display_name: app.display_name,
+                        method_used: "WingetUpgrade".into(),
+                        success: true,
+                        message: res.message,
+                        temp_cleaned_up: true,
+                    };
+                }
+                Ok(res) => {
+                    if let Some(l) = &self.logger {
+                        l.warn(
+                            "PackageService",
+                            format!(
+                                "Winget upgrade failed for '{}' ({}); falling back to direct download.",
+                                app.display_name, res.message
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(l) = &self.logger {
+                        l.warn(
+                            "PackageService",
+                            format!(
+                                "Winget upgrade errored for '{}' ({err}); falling back to direct download.",
+                                app.display_name
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        self.install_via_direct_download(&app, create_shortcuts, &mut restart_guard, ct)
+            .await
+    }
+
+    /// Detects the currently installed version of a catalog app from Winget, Uninstall Registry,
+    /// or canonical installation executable fallback.
+    pub fn detect_installed_version(
+        &self,
+        app: &AppCatalogItem,
+        winget_installed: &[WingetInstalledApp],
+        winget_updates: &[WingetUpdateItem],
+    ) -> Option<String> {
+        if let Some(wid) = &app.winget_id {
+            if let Some(found) = winget_installed
+                .iter()
+                .find(|w| w.id.eq_ignore_ascii_case(wid))
+            {
+                let v = found.version.trim();
+                if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
+                    return Some(v.to_string());
+                }
+            }
+            if let Some(upd) = winget_updates
+                .iter()
+                .find(|u| u.id.eq_ignore_ascii_case(wid))
+            {
+                let v = upd.installed_version.trim();
+                if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
+                    return Some(v.to_string());
+                }
+            }
+        }
+
+        if let Some(reg_ver) = self.find_uninstall_registry_version(&app.app_id) {
+            return Some(reg_ver);
+        }
+
+        self.resolve_installed_executable(app)
+            .map(|_| "Installed".to_string())
+    }
+
+    /// Resolves current version, latest version, and 3-state action status for all 10 catalog apps.
+    pub async fn resolve_catalog_statuses(
+        &self,
+        winget_installed: &[WingetInstalledApp],
+        winget_updates: &[WingetUpdateItem],
+        fetch_online_latest: bool,
+        ct: &CancellationToken,
+    ) -> Vec<CatalogAppStatus> {
+        let mut out = Vec::with_capacity(self.catalog.len());
+
+        for app in &self.catalog {
+            if ct.is_cancelled() {
+                break;
+            }
+            let installed_version =
+                self.detect_installed_version(app, winget_installed, winget_updates);
+
+            let mut matched_upgrade = false;
+            let mut latest_version: Option<String> = None;
+
+            if let Some(wid) = &app.winget_id {
+                if let Some(upd) = winget_updates
+                    .iter()
+                    .find(|u| u.id.eq_ignore_ascii_case(wid))
+                    && !upd.available_version.trim().is_empty()
+                {
+                    latest_version = Some(upd.available_version.trim().to_string());
+                    matched_upgrade = true;
+                } else if let Some(inst) = winget_installed
+                    .iter()
+                    .find(|w| w.id.eq_ignore_ascii_case(wid))
+                {
+                    if let Some(av) = inst
+                        .available_version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        latest_version = Some(av.to_string());
+                        matched_upgrade = true;
+                    } else if let Some(cur) = installed_version.as_ref() {
+                        latest_version = Some(cur.clone());
+                    }
+                }
+            }
+
+            if latest_version.is_none() && fetch_online_latest && !ct.is_cancelled() {
+                if let Some(wid) = &app.winget_id {
+                    latest_version = self.query_winget_latest_version(wid, ct).await;
+                } else if let Some(resolved_url) = self.resolve_download_url(app, ct).await {
+                    latest_version = extract_version_from_url(&app.app_id, &resolved_url);
+                }
+            }
+
+            let state = match (&installed_version, &latest_version) {
+                (None, _) => AppVersionState::NotInstalled,
+                (Some(_), _) if matched_upgrade => AppVersionState::UpdateAvailable,
+                (Some(cur), Some(lat))
+                    if !cur.eq_ignore_ascii_case("installed")
+                        && compare_versions(lat, cur).is_gt() =>
+                {
+                    AppVersionState::UpdateAvailable
+                }
+                (Some(_), _) => AppVersionState::UpToDate,
+            };
+
+            out.push(CatalogAppStatus {
+                app_id: app.app_id.clone(),
+                installed_version,
+                latest_version,
+                state,
+            });
+        }
+
+        out
+    }
+
+    async fn query_winget_latest_version(
+        &self,
+        winget_id: &str,
+        ct: &CancellationToken,
+    ) -> Option<String> {
+        let args = format!(
+            "show --id {} --exact --source winget --accept-source-agreements --disable-interactivity",
+            format_package_id_arg(winget_id)
+        );
+        let res = self
+            .runner
+            .run_async(
+                "winget.exe",
+                &args,
+                None,
+                Duration::from_secs(12),
+                ct.clone(),
+            )
+            .await
+            .ok()?;
+        if res.exit_code != 0 {
+            return None;
+        }
+        parse_winget_show_version(&res.stdout)
+    }
+
+    fn find_uninstall_registry_version(&self, app_id: &str) -> Option<String> {
+        let roots = [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        ];
+        let mut best: Option<String> = None;
+
+        for root in roots {
+            for sub in self.registry.sub_key_names(root) {
+                let key = format!("{root}\\{sub}");
+                let Some(display) = self.registry.get_string(&key, "DisplayName") else {
+                    continue;
+                };
+                if !matches_catalog_display_name(app_id, &display) {
+                    continue;
+                }
+                if let Some(ver) = self
+                    .registry
+                    .get_string(&key, "DisplayVersion")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let replace = match &best {
+                        None => true,
+                        Some(cur) => compare_versions(&ver, cur).is_gt(),
+                    };
+                    if replace {
+                        best = Some(ver);
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// Always sequences `VCRedistAIO` first (deduplicated) when present in the batch.
     pub async fn install_batch(
         &self,
         app_ids: &[String],
+        create_shortcuts: bool,
+        ct: &CancellationToken,
+    ) -> Vec<AppInstallResult> {
+        self.deploy_batch(app_ids, &[], create_shortcuts, ct).await
+    }
+
+    /// Installs or upgrades a selected batch of catalog apps, sequencing `VCRedistAIO` first.
+    /// Any app ID present in `upgrade_ids` uses `upgrade_catalog_app` instead of `install_application`.
+    pub async fn deploy_batch(
+        &self,
+        app_ids: &[String],
+        upgrade_ids: &[String],
         create_shortcuts: bool,
         ct: &CancellationToken,
     ) -> Vec<AppInstallResult> {
@@ -353,7 +766,13 @@ impl PackageService {
             if ct.is_cancelled() {
                 break;
             }
-            results.push(self.install_application(&id, create_shortcuts, ct).await);
+            let is_upgrade = upgrade_ids.iter().any(|u| u.eq_ignore_ascii_case(&id));
+            let res = if is_upgrade {
+                self.upgrade_catalog_app(&id, create_shortcuts, ct).await
+            } else {
+                self.install_application(&id, create_shortcuts, ct).await
+            };
+            results.push(res);
         }
         results
     }
@@ -525,14 +944,32 @@ impl PackageService {
                 ct.clone(),
             )
             .await?;
-        Ok(res.exit_code == 0)
+        if res.exit_code == 0 {
+            let _ = self
+                .runner
+                .run_async(
+                    "winget.exe",
+                    "source update --accept-source-agreements --disable-interactivity",
+                    None,
+                    QUERY_TIMEOUT,
+                    ct.clone(),
+                )
+                .await;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn update_all_packages(
         &self,
         ct: &CancellationToken,
     ) -> Result<ProcessExecutionResult> {
-        self.runner
+        if let Some(l) = &self.logger {
+            l.info("PackageService", "Running silent Winget upgrade --all...");
+        }
+        let res = self
+            .runner
             .run_async(
                 "winget.exe",
                 "upgrade --all --silent --accept-package-agreements --accept-source-agreements --disable-interactivity",
@@ -540,7 +977,22 @@ impl PackageService {
                 INSTALL_TIMEOUT,
                 ct.clone(),
             )
-            .await
+            .await?;
+        let detail = WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout);
+        let parsed = WingetCliParser::parse_exit_code(
+            res.exit_code,
+            "Upgrade All",
+            "all packages",
+            detail.as_deref(),
+        );
+        if let Some(l) = &self.logger {
+            if parsed.success {
+                l.success("PackageService", &parsed.message);
+            } else {
+                l.error("PackageService", &parsed.message);
+            }
+        }
+        Ok(res)
     }
 
     pub async fn search_packages(
@@ -564,6 +1016,16 @@ impl PackageService {
             || WingetCliParser::is_no_applications_found(res.exit_code)
             || res.exit_code != 0
         {
+            if !WingetCliParser::is_no_applications_found(res.exit_code)
+                && let Some(l) = &self.logger
+            {
+                let detail = WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout)
+                    .unwrap_or_else(|| format!("exit 0x{:08X}", res.exit_code as u32));
+                l.warn(
+                    "PackageService",
+                    format!("Winget search '{trimmed}' returned no results ({detail})."),
+                );
+            }
             return Ok(Vec::new());
         }
         Ok(WingetCliParser::parse_packages(&res.stdout))
@@ -573,20 +1035,39 @@ impl PackageService {
         &self,
         ct: &CancellationToken,
     ) -> Result<Vec<WingetInstalledApp>> {
-        let res = self
+        let mut res = self
             .runner
             .run_async(
                 "winget.exe",
-                "list --disable-interactivity --nowarn",
+                "list --accept-source-agreements --disable-interactivity --nowarn",
                 None,
                 QUERY_TIMEOUT,
                 ct.clone(),
             )
             .await?;
+        if !res.timed_out && res.exit_code != 0 && looks_like_source_agreement_error(&res) {
+            res = self
+                .runner
+                .run_async(
+                    "winget.exe",
+                    "list --source winget --accept-source-agreements --disable-interactivity --nowarn",
+                    None,
+                    QUERY_TIMEOUT,
+                    ct.clone(),
+                )
+                .await?;
+        }
         if res.timed_out
             || WingetCliParser::is_no_applications_found(res.exit_code)
             || res.exit_code != 0
         {
+            if !WingetCliParser::is_no_applications_found(res.exit_code)
+                && let Some(l) = &self.logger
+            {
+                let detail = WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout)
+                    .unwrap_or_else(|| format!("exit 0x{:08X}", res.exit_code as u32));
+                l.warn("PackageService", format!("Winget list failed ({detail})."));
+            }
             return Ok(Vec::new());
         }
         Ok(WingetCliParser::parse_installed_apps(&res.stdout))
@@ -596,23 +1077,99 @@ impl PackageService {
         &self,
         ct: &CancellationToken,
     ) -> Result<Vec<WingetUpdateItem>> {
-        let res = self
+        let mut res = self
             .runner
             .run_async(
                 "winget.exe",
-                "list --upgrade-available --disable-interactivity --nowarn",
+                "list --upgrade-available --accept-source-agreements --disable-interactivity --nowarn",
                 None,
                 QUERY_TIMEOUT,
                 ct.clone(),
             )
             .await?;
+        if !res.timed_out && res.exit_code != 0 && looks_like_source_agreement_error(&res) {
+            res = self
+                .runner
+                .run_async(
+                    "winget.exe",
+                    "list --upgrade-available --source winget --accept-source-agreements --disable-interactivity --nowarn",
+                    None,
+                    QUERY_TIMEOUT,
+                    ct.clone(),
+                )
+                .await?;
+        }
         if res.timed_out
             || WingetCliParser::is_no_applications_found(res.exit_code)
             || res.exit_code != 0
         {
+            if !WingetCliParser::is_no_applications_found(res.exit_code)
+                && let Some(l) = &self.logger
+            {
+                let detail = WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout)
+                    .unwrap_or_else(|| format!("exit 0x{:08X}", res.exit_code as u32));
+                l.warn(
+                    "PackageService",
+                    format!("Winget upgrade check failed ({detail})."),
+                );
+            }
             return Ok(Vec::new());
         }
         Ok(WingetCliParser::parse_updates(&res.stdout))
+    }
+
+    async fn resolve_truncated_winget_id(
+        &self,
+        raw_id: &str,
+        ct: &CancellationToken,
+    ) -> Result<String> {
+        let trimmed = raw_id.trim();
+        let Some(prefix) = trimmed.strip_suffix('\u{2026}') else {
+            return Ok(trimmed.to_string());
+        };
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Err(ToolyError::Validation(
+                "Winget package ID was truncated to empty prefix.".into(),
+            ));
+        }
+
+        // 1. Check canonical enterprise catalog first
+        if let Some(full) = self.catalog.iter().find_map(|item| {
+            item.winget_id
+                .as_deref()
+                .filter(|wid| {
+                    wid.len() >= prefix.len() && wid[..prefix.len()].eq_ignore_ascii_case(prefix)
+                })
+                .map(str::to_string)
+        }) {
+            return Ok(full);
+        }
+
+        // 2. Ask `winget show` for the exact untruncated ID (`Found <Name> [<Id>]`)
+        let args = format!(
+            "show --id {} --accept-source-agreements --disable-interactivity",
+            format_package_id_arg(prefix)
+        );
+        if let Ok(res) = self
+            .runner
+            .run_async("winget.exe", &args, None, QUERY_TIMEOUT, ct.clone())
+            .await
+            && res.exit_code == EXIT_SUCCESS
+            && let Some(resolved) = WingetCliParser::parse_show_package_id(&res.stdout)
+        {
+            if let Some(l) = &self.logger {
+                l.info(
+                    "PackageService",
+                    format!("Resolved truncated Winget ID '{prefix}...' -> '{resolved}'."),
+                );
+            }
+            return Ok(resolved);
+        }
+
+        Err(ToolyError::Validation(format!(
+            "Winget package ID '{prefix}...' was truncated by console output and could not be resolved to an exact ID."
+        )))
     }
 
     pub async fn install_winget_package(
@@ -620,23 +1177,38 @@ impl PackageService {
         package_id: &str,
         ct: &CancellationToken,
     ) -> Result<AppInstallResult> {
-        let id = package_id.trim();
-        if id.is_empty() {
+        let raw_id = package_id.trim();
+        if raw_id.is_empty() {
             return Err(ToolyError::Validation("Package ID cannot be empty.".into()));
+        }
+        let id = self.resolve_truncated_winget_id(raw_id, ct).await?;
+        if let Some(l) = &self.logger {
+            l.info(
+                "PackageService",
+                format!("Running winget install for '{id}'..."),
+            );
         }
         let args = format!(
             "install --id {} --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity",
-            format_package_id_arg(id)
+            format_package_id_arg(&id)
         );
         let res = self
             .runner
             .run_async("winget.exe", &args, None, INSTALL_TIMEOUT, ct.clone())
             .await?;
+        let detail = WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout);
         let parsed =
-            WingetCliParser::parse_exit_code(res.exit_code, "Install", id, Some(&res.stderr));
+            WingetCliParser::parse_exit_code(res.exit_code, "Install", &id, detail.as_deref());
+        if let Some(l) = &self.logger {
+            if parsed.success {
+                l.success("PackageService", &parsed.message);
+            } else {
+                l.error("PackageService", &parsed.message);
+            }
+        }
         Ok(AppInstallResult {
-            app_id: id.to_string(),
-            display_name: id.to_string(),
+            app_id: id.clone(),
+            display_name: id,
             method_used: "Winget".into(),
             success: parsed.success,
             message: parsed.message,
@@ -649,20 +1221,89 @@ impl PackageService {
         package_id: &str,
         ct: &CancellationToken,
     ) -> Result<AppInstallResult> {
-        let id = package_id.trim();
-        if id.is_empty() {
+        let raw_id = package_id.trim();
+        if raw_id.is_empty() {
             return Err(ToolyError::Validation("Package ID cannot be empty.".into()));
         }
-        let args = format!(
-            "upgrade --id {} --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity",
+        let id = self.resolve_truncated_winget_id(raw_id, ct).await?;
+
+        // Close conflicting processes when upgrading a known catalog app from the Winget tab.
+        let matching_procs: Vec<String> = self
+            .catalog
+            .iter()
+            .find(|a| {
+                a.winget_id
+                    .as_deref()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(&id))
+            })
+            .map(|a| a.conflicting_processes.clone())
+            .unwrap_or_default();
+
+        if matching_procs.is_empty() {
+            return self.upgrade_winget_package_raw(&id, ct).await;
+        }
+
+        let proc_refs: Vec<&str> = matching_procs.iter().map(String::as_str).collect();
+        let (_closed, mut restart_guard) = self
+            .lock_guard
+            .acquire_restart_guard(&proc_refs, Some(Duration::from_secs(3)), true, ct)
+            .await;
+        let result = self.upgrade_winget_package_raw(&id, ct).await;
+        if !result.as_ref().is_ok_and(|r| r.success) {
+            restart_guard.disarm();
+        }
+        result
+    }
+
+    async fn upgrade_winget_package_raw(
+        &self,
+        id: &str,
+        ct: &CancellationToken,
+    ) -> Result<AppInstallResult> {
+        if let Some(l) = &self.logger {
+            l.info(
+                "PackageService",
+                format!("Running winget upgrade for '{id}'..."),
+            );
+        }
+        // Omit `--source winget` first so packages installed from `msstore` or other sources
+        // upgrade cleanly; only scope to `--source winget` if multiple matches are reported.
+        let base_args = format!(
+            "upgrade --id {} --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity",
             format_package_id_arg(id)
         );
-        let res = self
+        let mut res = self
             .runner
-            .run_async("winget.exe", &args, None, INSTALL_TIMEOUT, ct.clone())
+            .run_async("winget.exe", &base_args, None, INSTALL_TIMEOUT, ct.clone())
             .await?;
+
+        if res.exit_code == EXIT_MULTIPLE_APPLICATIONS_FOUND {
+            let scoped_args = format!(
+                "upgrade --id {} --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity",
+                format_package_id_arg(id)
+            );
+            res = self
+                .runner
+                .run_async(
+                    "winget.exe",
+                    &scoped_args,
+                    None,
+                    INSTALL_TIMEOUT,
+                    ct.clone(),
+                )
+                .await?;
+        }
+
+        let detail = WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout);
         let parsed =
-            WingetCliParser::parse_exit_code(res.exit_code, "Upgrade", id, Some(&res.stderr));
+            WingetCliParser::parse_exit_code(res.exit_code, "Upgrade", id, detail.as_deref());
+        if let Some(l) = &self.logger {
+            if parsed.success {
+                l.success("PackageService", &parsed.message);
+            } else {
+                l.error("PackageService", &parsed.message);
+            }
+        }
         Ok(AppInstallResult {
             app_id: id.to_string(),
             display_name: id.to_string(),
@@ -678,23 +1319,38 @@ impl PackageService {
         package_id: &str,
         ct: &CancellationToken,
     ) -> Result<AppInstallResult> {
-        let id = package_id.trim();
-        if id.is_empty() {
+        let raw_id = package_id.trim();
+        if raw_id.is_empty() {
             return Err(ToolyError::Validation("Package ID cannot be empty.".into()));
         }
+        let id = self.resolve_truncated_winget_id(raw_id, ct).await?;
+        if let Some(l) = &self.logger {
+            l.info(
+                "PackageService",
+                format!("Running winget uninstall for '{id}'..."),
+            );
+        }
         let args = format!(
-            "uninstall --id {} --exact --silent --disable-interactivity",
-            format_package_id_arg(id)
+            "uninstall --id {} --exact --silent --accept-source-agreements --disable-interactivity",
+            format_package_id_arg(&id)
         );
         let res = self
             .runner
             .run_async("winget.exe", &args, None, INSTALL_TIMEOUT, ct.clone())
             .await?;
+        let detail = WingetCliParser::extract_diagnostic_detail(&res.stderr, &res.stdout);
         let parsed =
-            WingetCliParser::parse_exit_code(res.exit_code, "Uninstall", id, Some(&res.stderr));
+            WingetCliParser::parse_exit_code(res.exit_code, "Uninstall", &id, detail.as_deref());
+        if let Some(l) = &self.logger {
+            if parsed.success {
+                l.success("PackageService", &parsed.message);
+            } else {
+                l.error("PackageService", &parsed.message);
+            }
+        }
         Ok(AppInstallResult {
-            app_id: id.to_string(),
-            display_name: id.to_string(),
+            app_id: id.clone(),
+            display_name: id,
             method_used: "Winget".into(),
             success: parsed.success,
             message: parsed.message,
@@ -709,6 +1365,145 @@ fn format_package_id_arg(id: &str) -> String {
     } else {
         id.to_string()
     }
+}
+
+/// Deterministic numeric-segment version comparator (strips optional leading `v`/`V`).
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let na = a.trim().trim_start_matches(['v', 'V']);
+    let nb = b.trim().trim_start_matches(['v', 'V']);
+    if na.eq_ignore_ascii_case(nb) {
+        return std::cmp::Ordering::Equal;
+    }
+
+    let segs_a: Vec<&str> = na
+        .split(['.', '-', '_', ' '])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let segs_b: Vec<&str> = nb
+        .split(['.', '-', '_', ' '])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let max_len = segs_a.len().max(segs_b.len());
+
+    for i in 0..max_len {
+        let sa = segs_a.get(i).copied().unwrap_or("0");
+        let sb = segs_b.get(i).copied().unwrap_or("0");
+        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+            (Ok(pa), Ok(pb)) => pa.cmp(&pb),
+            _ => sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase()),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn parse_winget_show_version(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Version:") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn matches_catalog_display_name(app_id: &str, display_name: &str) -> bool {
+    let low = display_name.to_ascii_lowercase();
+    match app_id.to_ascii_lowercase().as_str() {
+        "vcredistaio" => low.contains("visual c++") && low.contains("redistributable"),
+        "unikey" => low.contains("unikey"),
+        "ultravnc" => low.contains("ultravnc"),
+        "ultraviewer" => low.contains("ultraviewer"),
+        "klitecodec" => low.contains("k-lite"),
+        "chrome" => low.contains("google chrome"),
+        "foxitreader" => low.contains("foxit pdf reader") || low.contains("foxit reader"),
+        "zalo" => low == "zalo" || low.starts_with("zalo "),
+        "winrar" => low.contains("winrar"),
+        "zoom" => low == "zoom" || low.starts_with("zoom ") || low.contains("zoom workplace"),
+        _ => false,
+    }
+}
+
+fn extract_version_from_url(app_id: &str, url: &str) -> Option<String> {
+    let fname = url.split('?').next().unwrap_or(url).rsplit('/').next()?;
+    match app_id.to_ascii_lowercase().as_str() {
+        "unikey" => {
+            // e.g. unikey46RC2-230919-win64.zip -> 4.6 RC2
+            let re = Regex::new(r"(?i)unikey(\d)(\d+)([a-z0-9]*)").ok()?;
+            let caps = re.captures(fname)?;
+            let maj = caps.get(1)?.as_str();
+            let min = caps.get(2)?.as_str();
+            let suf = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if suf.is_empty() {
+                Some(format!("{maj}.{min}"))
+            } else {
+                Some(format!("{maj}.{min} {}", suf.to_ascii_uppercase()))
+            }
+        }
+        "ultravnc" => {
+            if let Ok(re_dotted) = Regex::new(r"(?i)(\d+[_.]\d+[_.]\d+(?:[_.]\d+)?)")
+                && let Some(caps) = re_dotted.captures(fname)
+                && let Some(m) = caps.get(1)
+            {
+                return Some(m.as_str().replace('_', "."));
+            }
+            let re_compact = Regex::new(r"(?i)ultravnc_(\d)(\d)(\d)(\d)_").ok()?;
+            let caps = re_compact.captures(fname)?;
+            Some(format!(
+                "{}.{}.{}.{}",
+                caps.get(1)?.as_str(),
+                caps.get(2)?.as_str(),
+                caps.get(3)?.as_str(),
+                caps.get(4)?.as_str()
+            ))
+        }
+        _ => {
+            let re = Regex::new(r"(\d+\.\d+(?:\.\d+)*)").ok()?;
+            let caps = re.captures(fname)?;
+            Some(caps.get(1)?.as_str().to_string())
+        }
+    }
+}
+
+fn looks_like_source_agreement_error(res: &ProcessExecutionResult) -> bool {
+    let combined = format!("{} {}", res.stdout, res.stderr).to_ascii_lowercase();
+    combined.contains("source agreement")
+        || combined.contains("geographic region")
+        || combined.contains("msstore")
+}
+
+/// Resolves the official `uvnc.eu` direct x64 setup URL from `https://uvnc.com/downloads/ultravnc.html`,
+/// which lists `Latest release version: UltraVNC X.Y.Z.W` rather than embedding direct `.exe` hrefs.
+fn resolve_ultravnc_release_url(html: &str) -> Option<String> {
+    let patterns = [
+        r"(?i)Latest\s+release\s+version:\s*UltraVNC\s+(\d+)\.(\d+)\.(\d+)\.(\d+)",
+        r"(?i)UltraVNC\s+(\d+)\.(\d+)\.(\d+)\.(\d+)\s*</a>",
+    ];
+    for pat in patterns {
+        if let Ok(re) = Regex::new(pat)
+            && let Some(caps) = re.captures(html)
+            && let (Some(maj), Some(min), Some(patch), Some(build)) =
+                (caps.get(1), caps.get(2), caps.get(3), caps.get(4))
+        {
+            let bucket = format!("{}{}00", maj.as_str(), min.as_str());
+            let compact = format!(
+                "{}{}{}{}",
+                maj.as_str(),
+                min.as_str(),
+                patch.as_str(),
+                build.as_str()
+            );
+            return Some(format!(
+                "https://www.uvnc.eu/download/{bucket}/UltraVNC_{compact}_x64_Setup.exe"
+            ));
+        }
+    }
+    None
 }
 
 fn resolve_relative_url(base: &str, href: &str) -> String {

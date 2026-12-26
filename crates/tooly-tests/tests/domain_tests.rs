@@ -3,17 +3,18 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tooly_core::ToolyError;
 use tooly_core::domains::apps::{
-    OfficeService, OutlookService, PackageService, TuningService, decode_mapi_ansi,
-    decode_mapi_unicode,
+    OfficeService, OutlookService, PackageService, TuningService, compare_versions,
+    decode_mapi_ansi, decode_mapi_unicode,
 };
 use tooly_core::domains::connectivity::{
-    NetworkOrchestrator, PRINTER_ERROR_CATALOG, PrinterService,
+    NetworkOrchestrator, PRINTER_ERROR_CATALOG, PrinterService, all_printer_role_fixes,
 };
 use tooly_core::domains::identity::{BACKUP_MANIFEST_FILE_NAME, BackupService, IdentityService};
 use tooly_core::domains::system::SystemHealthService;
 use tooly_core::models::{
-    AdapterDnsConfig, AdapterIpConfig, CertExportFormat, CertStoreLocation, PointAndPrintPreset,
-    PrinterRemediationRole, ProcessExecutionResult,
+    AdapterDnsConfig, AdapterIpConfig, AppVersionState, CertExportFormat, CertStoreLocation,
+    PointAndPrintPreset, PrinterRemediationRole, ProcessExecutionResult, WingetInstalledApp,
+    WingetUpdateItem,
 };
 use tooly_core::safety::{AtomicRegistryService, ProcessLockGuard, ResourceGuard};
 use tooly_core::traits::{FileSystemService, RegistryService, RegistryValue, WmiRow, WmiValue};
@@ -554,6 +555,12 @@ async fn packages_batch_sequences_vcredist_first_and_tuning_blocks_subdomain_byp
 
     assert_eq!(pkgs.get_catalog().len(), 10);
 
+    // Provide realistic UniKey download page HTML so scrape-to-zip resolution is exercised.
+    net.set_download_payload(
+        "https://www.unikey.org/download.html",
+        b"<html><a href=\"https://www.unikey.org/assets/release/unikey46RC2-230919-win64.zip\">Download</a></html>".to_vec(),
+    );
+
     // VCRedistAIO must always execute FIRST even when passed last
     let results = pkgs
         .install_batch(
@@ -599,4 +606,251 @@ async fn packages_batch_sequences_vcredist_first_and_tuning_blocks_subdomain_byp
     );
     let html_res = tuning.launch_win11_debloat(None, &ct).await.unwrap();
     assert!(!html_res.syntax_valid && !html_res.execution_success && html_res.exit_code == -2);
+}
+
+#[tokio::test]
+async fn printer_role_fixes_and_selected_tokens_remediation() {
+    let (runner, fs, reg, atomic, lock, _, logger) = make_common();
+    let net = Arc::new(FakeNetwork::new(Some(fs.clone())));
+    let wmi = Arc::new(FakeWmi::new());
+    let native = Arc::new(FakePrinterNative::default());
+    let printers = PrinterService::new(
+        runner,
+        fs,
+        reg,
+        atomic,
+        lock,
+        Some(wmi),
+        Some(net),
+        Some(native),
+        Some(logger),
+    );
+    let ct = CancellationToken::new();
+
+    let all_fixes = all_printer_role_fixes();
+    assert_eq!(all_fixes.len(), 14);
+    assert!(
+        all_fixes
+            .iter()
+            .any(|f| f.role == PrinterRemediationRole::Server)
+    );
+    assert!(
+        all_fixes
+            .iter()
+            .any(|f| f.role == PrinterRemediationRole::Client)
+    );
+    assert!(
+        all_fixes
+            .iter()
+            .any(|f| f.role == PrinterRemediationRole::Both)
+    );
+
+    let empty_res = printers.remediate_selected_tokens(&[], &ct).await;
+    assert!(!empty_res.success);
+
+    let tokens = vec![
+        "0x0000011b".to_string(),
+        "0x00000709".to_string(),
+        "RpcProtocols".to_string(),
+    ];
+    let mixed = printers.remediate_selected_tokens(&tokens, &ct).await;
+    assert!(mixed.success);
+    assert_eq!(mixed.actions_executed, 3);
+}
+
+#[tokio::test]
+async fn package_catalog_version_comparison_and_status_classification() {
+    let (runner, fs, reg, atomic, lock, _, logger) = make_common();
+    let net = Arc::new(FakeNetwork::new(Some(fs.clone())));
+    let tuning = Arc::new(TuningService::new(
+        runner.clone(),
+        fs.clone(),
+        atomic,
+        lock.clone(),
+        net.clone(),
+        Some(logger.clone()),
+    ));
+    let pkgs = PackageService::new(
+        runner,
+        fs,
+        reg.clone(),
+        lock,
+        net,
+        Some(tuning),
+        Some(logger),
+    );
+    let ct = CancellationToken::new();
+
+    assert_eq!(
+        compare_versions("1.10.0", "1.2.0"),
+        std::cmp::Ordering::Greater
+    );
+    assert_eq!(
+        compare_versions("4.6.2", "4.6.2"),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        compare_versions("130.0.6723.58", "132.0.6834.110"),
+        std::cmp::Ordering::Less
+    );
+    assert!(
+        AppVersionState::UpdateAvailable.sort_rank() < AppVersionState::NotInstalled.sort_rank()
+    );
+    assert!(AppVersionState::NotInstalled.sort_rank() < AppVersionState::UpToDate.sort_rank());
+
+    // Simulate Chrome outdated, Foxit up-to-date, and UniKey installed via Uninstall registry
+    let installed = vec![
+        WingetInstalledApp {
+            name: "Google Chrome".into(),
+            id: "Google.Chrome".into(),
+            version: "130.0.6723.58".into(),
+            available_version: Some("132.0.6834.110".into()),
+            source: "winget".into(),
+        },
+        WingetInstalledApp {
+            name: "Foxit PDF Reader".into(),
+            id: "Foxit.FoxitReader".into(),
+            version: "2024.4.0.27683".into(),
+            available_version: None,
+            source: "winget".into(),
+        },
+    ];
+    let updates = vec![WingetUpdateItem {
+        name: "Google Chrome".into(),
+        id: "Google.Chrome".into(),
+        installed_version: "130.0.6723.58".into(),
+        available_version: "132.0.6834.110".into(),
+        source: "winget".into(),
+    }];
+
+    reg.set_value(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UniKey",
+        "DisplayName",
+        &RegistryValue::String("UniKey 4.6".into()),
+    )
+    .unwrap();
+    reg.set_value(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UniKey",
+        "DisplayVersion",
+        &RegistryValue::String("4.6.230919".into()),
+    )
+    .unwrap();
+
+    let statuses = pkgs
+        .resolve_catalog_statuses(&installed, &updates, false, &ct)
+        .await;
+    assert_eq!(statuses.len(), 10);
+
+    let chrome = statuses.iter().find(|s| s.app_id == "Chrome").unwrap();
+    assert_eq!(chrome.state, AppVersionState::UpdateAvailable);
+    assert_eq!(chrome.installed_version.as_deref(), Some("130.0.6723.58"));
+    assert_eq!(chrome.latest_version.as_deref(), Some("132.0.6834.110"));
+
+    let foxit = statuses.iter().find(|s| s.app_id == "FoxitReader").unwrap();
+    assert_eq!(foxit.state, AppVersionState::UpToDate);
+    assert_eq!(foxit.installed_version.as_deref(), Some("2024.4.0.27683"));
+
+    let unikey = statuses.iter().find(|s| s.app_id == "UniKey").unwrap();
+    assert_eq!(unikey.state, AppVersionState::UpToDate);
+
+    let zalo = statuses.iter().find(|s| s.app_id == "Zalo").unwrap();
+    assert_eq!(zalo.state, AppVersionState::NotInstalled);
+}
+
+#[tokio::test]
+async fn package_upgrade_closes_processes_avoids_false_success_and_logs_failures() {
+    let (runner, fs, reg, atomic, lock, _, logger) = make_common();
+    let net = Arc::new(FakeNetwork::new(Some(fs.clone())));
+    let tuning = Arc::new(TuningService::new(
+        runner.clone(),
+        fs.clone(),
+        atomic,
+        lock.clone(),
+        net.clone(),
+        Some(logger.clone()),
+    ));
+    let pkgs = PackageService::new(
+        runner.clone(),
+        fs.clone(),
+        reg.clone(),
+        lock,
+        net.clone(),
+        Some(tuning),
+        Some(logger.clone()),
+    );
+    let ct = CancellationToken::new();
+
+    // Simulate Chrome running during upgrade and Winget upgrade failing with MSI 1603.
+    runner.add_process(4242, "chrome");
+    runner.add_handler(|cmd, args| {
+        if cmd.eq_ignore_ascii_case("winget.exe") && args.starts_with("upgrade ") {
+            return Some(ProcessExecutionResult {
+                exit_code: 1603,
+                stdout: "-\r\nInstaller failed with exit code: 1603\r\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+                cancelled: false,
+            });
+        }
+        None
+    });
+
+    let up_res = pkgs.upgrade_catalog_app("Chrome", false, &ct).await;
+    assert!(up_res.success);
+    assert_eq!(up_res.method_used, "DirectDownload");
+    assert!(up_res.temp_cleaned_up);
+
+    // Must NOT fall back to `winget install` (which would return EXIT_ALREADY_INSTALLED false-success).
+    let invocations = runner.invocations();
+    assert!(
+        !invocations
+            .iter()
+            .any(|(cmd, args)| cmd.eq_ignore_ascii_case("winget.exe")
+                && args.starts_with("install ")),
+        "upgrade_catalog_app must fall back to DirectDownload, never winget install"
+    );
+    // Failure detail from winget stdout must be logged.
+    let logs = logger.entries();
+    assert!(
+        logs.iter()
+            .any(|e| e.message.contains("1603") && e.component == "PackageService"),
+        "expected winget failure diagnostics in PackageService logs"
+    );
+
+    // deploy_batch routes upgrade_ids to winget upgrade while keeping VCRedistAIO first.
+    let (runner2, fs2, reg2, _atomic2, lock2, _, logger2) = make_common();
+    let net2 = Arc::new(FakeNetwork::new(Some(fs2.clone())));
+    let pkgs2 = PackageService::new(
+        runner2.clone(),
+        fs2,
+        reg2,
+        lock2,
+        net2.clone(),
+        None,
+        Some(logger2.clone()),
+    );
+    let batch = pkgs2
+        .deploy_batch(
+            &["Chrome".into(), "FoxitReader".into(), "VCRedistAIO".into()],
+            &["Chrome".into()],
+            false,
+            &ct,
+        )
+        .await;
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch[0].app_id, "VCRedistAIO");
+    assert_eq!(batch[1].method_used, "WingetUpgrade");
+    assert_eq!(batch[2].method_used, "Winget");
+
+    // Scraping an HTML page without a matching installer link must return None, not the HTML URL.
+    net2.set_download_payload(
+        "https://www.unikey.org/download.html",
+        b"<html><body>No links available</body></html>".to_vec(),
+    );
+    let unikey_app = pkgs2.get_app("UniKey").unwrap();
+    assert!(pkgs2.resolve_download_url(unikey_app, &ct).await.is_none());
+    assert!(logger2.entries().iter().any(|e| {
+        e.message
+            .contains("Failed to extract installer download link")
+    }));
 }

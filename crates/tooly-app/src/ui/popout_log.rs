@@ -1,9 +1,10 @@
+use crate::assets::Lucide;
 use crate::services::AppServices;
 use crate::theme::{log_level_colors, pill};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme, IconName, Sizable as _, StyledExt as _};
+use gpui_kit::component::{ActiveTheme, Sizable as _, StyledExt as _};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, Styled, Window, div, px,
@@ -14,7 +15,7 @@ use tooly_core::models::{ActivityLogEntry, LogLevel};
 
 const MAX_POPOUT_LOGS: usize = 5000;
 
-/// Secondary independent GPUI window (`780x460`) for dedicated live log monitoring.
+/// Secondary independent GPUI window (`760x440`) for dedicated live log monitoring.
 pub struct PopoutLogWindow {
     logs: VecDeque<ActivityLogEntry>,
     level_filter: Option<LogLevel>,
@@ -31,35 +32,35 @@ impl PopoutLogWindow {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter log lines..."));
 
-        let mut rx = services.logger.subscribe();
-        let rt = services.rt.clone();
-        cx.spawn(async move |this, cx| {
+        let mut broadcast_rx = services.logger.subscribe();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        services.rt.spawn(async move {
             loop {
-                let (tx_one, rx_one) = tokio::sync::oneshot::channel();
-                let mut rx_next = rx.resubscribe();
-                rt.spawn(async move {
-                    let res = rx_next.recv().await;
-                    let _ = tx_one.send(res);
-                });
-                match rx_one.await {
-                    Ok(Ok(entry)) => {
-                        let keep = this
-                            .update(cx, |view, cx| {
-                                if view.logs.len() >= MAX_POPOUT_LOGS {
-                                    view.logs.pop_front();
-                                }
-                                view.logs.push_back(entry);
-                                cx.notify();
-                            })
-                            .is_ok();
-                        if !keep {
+                match broadcast_rx.recv().await {
+                    Ok(entry) => {
+                        if tx.send(entry).is_err() {
                             break;
                         }
                     }
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                        rx = services.logger.subscribe();
-                    }
-                    _ => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(entry) = rx.recv().await {
+                let keep = this
+                    .update(cx, |view, cx| {
+                        if view.logs.len() >= MAX_POPOUT_LOGS {
+                            view.logs.pop_front();
+                        }
+                        view.logs.push_back(entry);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !keep {
+                    break;
                 }
             }
         })
@@ -97,9 +98,9 @@ impl Render for PopoutLogWindow {
         let level_buttons: Vec<(&'static str, Option<LogLevel>)> = vec![
             ("All", None),
             ("Info", Some(LogLevel::Info)),
-            ("Success", Some(LogLevel::Success)),
+            ("OK", Some(LogLevel::Success)),
             ("Warn", Some(LogLevel::Warning)),
-            ("Error", Some(LogLevel::Error)),
+            ("Err", Some(LogLevel::Error)),
         ];
 
         div()
@@ -122,10 +123,10 @@ impl Render for PopoutLogWindow {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                div().text_sm().font_semibold().child(format!(
-                                    "Tooly Activity Log ({} entries)",
-                                    filtered.len()
-                                )),
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(format!("Activity Log ({})", filtered.len())),
                             )
                             .children(level_buttons.into_iter().map(|(label, lvl)| {
                                 let active = self.level_filter == lvl;
@@ -154,7 +155,7 @@ impl Render for PopoutLogWindow {
                                 Button::new("pop-copy")
                                     .xsmall()
                                     .ghost()
-                                    .icon(IconName::Copy)
+                                    .icon(Lucide::Copy)
                                     .label("Copy")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let text = this
@@ -178,7 +179,7 @@ impl Render for PopoutLogWindow {
                                 Button::new("pop-clear")
                                     .xsmall()
                                     .ghost()
-                                    .icon(IconName::Delete)
+                                    .icon(Lucide::Delete)
                                     .label("Clear")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.logs.clear();
@@ -200,7 +201,7 @@ impl Render for PopoutLogWindow {
                     .font_family(t.mono_font_family.clone())
                     .text_xs()
                     .children(filtered.into_iter().rev().take(600).map(|entry| {
-                        let (bg, fg) = log_level_colors(entry.level);
+                        let (bg, fg) = log_level_colors(entry.level, cx);
                         div()
                             .flex()
                             .items_start()

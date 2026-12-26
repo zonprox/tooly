@@ -7201,7 +7201,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tooly-app"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -7218,7 +7218,7 @@ dependencies = [
 
 [[package]]
 name = "tooly-core"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "parking_lot 0.13.0",
@@ -7234,7 +7234,7 @@ dependencies = [
 
 [[package]]
 name = "tooly-tests"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7252,7 +7252,7 @@ dependencies = [
 
 [[package]]
 name = "tooly-win"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "encoding_rs",

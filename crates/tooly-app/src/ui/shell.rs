@@ -1,20 +1,30 @@
+use crate::assets::Lucide;
 use crate::executor::{execute_confirmed_action, open_preflight_dialog, preflight_spec_for};
 use crate::services::AppServices;
-use crate::state::{AppData, DrawerTab, InspectorTarget, ToolyAction};
-use crate::theme::{banner_err_bg, banner_ok_bg, log_level_colors, pill, subtle_chip};
-use crate::ui::command_palette::{build_command_index, filter_commands};
-use crate::ui::inspectors::render_inspector;
-use crate::ui::popout_log::PopoutLogWindow;
-use crate::ui::workspaces::{
-    apps::render_apps, identity::render_identity, overview::render_overview, system::render_system,
+use crate::state::{
+    AppData, CarePhase, DEFAULT_OUTLOOK_FOLDER, DEFAULT_PST_FILENAME, FixDetail, FixTopic,
+    GuidedTab, PstWizardAction, SheetKind, ToolyAction,
 };
-use crate::{CloseOverlay, OpenCommandPalette, ToggleActivityDrawer};
+use crate::theme::{
+    color_primary, color_success, color_warning, log_level_colors, pill, status_dot, subtle_chip,
+};
+use crate::ui::command_palette::{build_command_index, filter_commands};
+use crate::ui::components::icon_sized;
+use crate::ui::pages::{
+    admin::render_admin, apps::render_apps, backup::render_backup, care::render_care,
+    fix::render_fix,
+};
+use crate::ui::popout_log::PopoutLogWindow;
+use crate::{
+    CloseOverlay, OpenCommandPalette, PaletteConfirm, PaletteDown, PaletteUp, ToggleActivityDrawer,
+};
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::component::{ActiveTheme, Disableable as _, IconName, Sizable as _, StyledExt as _};
+use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, StyledExt as _};
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
@@ -24,15 +34,25 @@ use gpui_kit::{
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tooly_core::models::{LogLevel, WorkspaceDomain};
+use tooly_core::models::LogLevel;
 use tooly_core::traits::ElevationService as _;
 
-/// All reactive input field entities shared across workspaces, inspectors, palette, and console.
+/// Off-thread native Windows file/folder dialog mode.
+pub enum PathPickerKind {
+    Folder,
+    OpenFile {
+        filter_name: &'static str,
+        extensions: &'static [&'static str],
+    },
+}
+
+/// All reactive input field entities shared across Guided Care pages, wizards, palette, and sheets.
 pub struct WorkbenchInputs {
     pub palette_search: Entity<InputState>,
     pub log_search: Entity<InputState>,
 
-    // System
+    // Fix
+    pub fix_search: Entity<InputState>,
     pub wim_source: Entity<InputState>,
     pub printer_error_search: Entity<InputState>,
     pub printer_host_probe: Entity<InputState>,
@@ -43,13 +63,13 @@ pub struct WorkbenchInputs {
     pub adapter_dns2: Entity<InputState>,
     pub adapter_mtu: Entity<InputState>,
 
-    // Apps
+    // Apps & Outlook
     pub pkg_search: Entity<InputState>,
-    pub pst_target_path: Entity<InputState>,
     pub pst_dest_dir: Entity<InputState>,
+    pub pst_filename: Entity<InputState>,
     pub custom_debloat_url: Entity<InputState>,
 
-    // Identity
+    // Admin & Backup
     pub account_reset_password: Entity<InputState>,
     pub new_acc_user: Entity<InputState>,
     pub new_acc_pass: Entity<InputState>,
@@ -66,45 +86,38 @@ pub struct WorkbenchInputs {
 impl WorkbenchInputs {
     fn new(window: &mut Window, cx: &mut Context<ToolyWorkbench>) -> Self {
         Self {
-            palette_search: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Type an action, printer error (0x0000011b), app, or device...")
+            palette_search: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Action, 0x code, or device...")),
+            log_search: cx.new(|cx| InputState::new(window, cx).placeholder("Filter log...")),
+            fix_search: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("0x0000011b | 0x80070035 | 0x80090016...")
             }),
-            log_search: cx.new(|cx| InputState::new(window, cx).placeholder("Filter console...")),
-            wim_source: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(r"Optional offline WIM/ESD path (e.g. D:\sources\install.wim)")
-            }),
-            printer_error_search: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Filter by code (0x00000709) or symptom...")
-            }),
+            wim_source: cx
+                .new(|cx| InputState::new(window, cx).placeholder(r"D:\sources\install.wim")),
+            printer_error_search: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Filter code...")),
             printer_host_probe: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Print server IP / hostname")),
-            adapter_ip: cx
-                .new(|cx| InputState::new(window, cx).placeholder("IPv4 (e.g. 192.168.1.50)")),
-            adapter_mask: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Subnet Mask (255.255.255.0)")),
-            adapter_gateway: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Default Gateway")),
-            adapter_dns1: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Preferred DNS (e.g. 1.1.1.1)")),
-            adapter_dns2: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Alternate DNS (e.g. 8.8.8.8)")),
+                .new(|cx| InputState::new(window, cx).placeholder("Print server IP / host")),
+            adapter_ip: cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.50")),
+            adapter_mask: cx.new(|cx| InputState::new(window, cx).placeholder("255.255.255.0")),
+            adapter_gateway: cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.1")),
+            adapter_dns1: cx.new(|cx| InputState::new(window, cx).placeholder("1.1.1.1")),
+            adapter_dns2: cx.new(|cx| InputState::new(window, cx).placeholder("8.8.8.8")),
             adapter_mtu: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("1500")
                     .default_value("1500")
             }),
-            pkg_search: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Filter bundle or search Winget catalog...")
-            }),
-            pst_target_path: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(r"Target new PST (e.g. D:\Mail\NewDefault.pst)")
-            }),
+            pkg_search: cx.new(|cx| InputState::new(window, cx).placeholder("Filter apps...")),
             pst_dest_dir: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(r"Destination folder (e.g. D:\OutlookBackup)")
+                    .placeholder(DEFAULT_OUTLOOK_FOLDER)
+                    .default_value(DEFAULT_OUTLOOK_FOLDER)
+            }),
+            pst_filename: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DEFAULT_PST_FILENAME)
+                    .default_value(DEFAULT_PST_FILENAME)
             }),
             custom_debloat_url: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("https://raw.githubusercontent.com/...")
@@ -120,39 +133,36 @@ impl WorkbenchInputs {
                     .placeholder("Password")
                     .masked(true)
             }),
-            new_acc_desc: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Description (optional)")),
-            domain_name: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Domain FQDN (e.g. corp.local)")),
+            new_acc_desc: cx.new(|cx| InputState::new(window, cx).placeholder("Optional")),
+            domain_name: cx.new(|cx| InputState::new(window, cx).placeholder("corp.local")),
             domain_unlock_user: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Domain sAMAccountName")),
-            domain_join_user: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Domain Admin User")),
+                .new(|cx| InputState::new(window, cx).placeholder("sAMAccountName")),
+            domain_join_user: cx.new(|cx| InputState::new(window, cx).placeholder("Admin User")),
             domain_join_pass: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Domain Admin Password")
+                    .placeholder("Password")
                     .masked(true)
             }),
             backup_dest_dir: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(r"Backup directory (e.g. D:\ToolyBackups)")
+                    .placeholder(r"D:\ToolyBackups")
                     .default_value(r"C:\ToolyBackups")
             }),
             backup_cert_pass: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("PFX Password (optional)")
+                    .placeholder("PFX Password")
                     .masked(true)
             }),
             restore_src_dir: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(r"Backup directory containing manifest")
+                    .placeholder(r"D:\ToolyBackups")
                     .default_value(r"C:\ToolyBackups")
             }),
         }
     }
 }
 
-/// Root GPUI view implementing the 4-workspace clean-room `Tooly` workbench.
+/// Root GPUI view implementing the frameless Visual-First Guided Care workbench.
 pub struct ToolyWorkbench {
     pub services: Arc<AppServices>,
     pub data: AppData,
@@ -169,6 +179,7 @@ impl ToolyWorkbench {
             wu_blocked: services.system_health.is_windows_updates_blocked(),
             pnp_audit: Some(services.printers.audit_point_and_print_policy()),
             profile_map: Some(services.backup.get_user_profile_map(None)),
+            office_inventory: Some(services.office_c2r.detect_installed_office()),
             ..Default::default()
         };
 
@@ -213,12 +224,7 @@ impl ToolyWorkbench {
         execute_confirmed_action(self, action, window, cx);
     }
 
-    pub fn open_adapter_inspector(
-        &mut self,
-        name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_adapter_detail(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ad) = self.data.adapters.iter().find(|a| a.name == name).cloned() {
             self.data.adapter_use_dhcp_ip = ad.dhcp_enabled;
             self.data.adapter_use_dhcp_dns = ad.dns_servers.is_empty();
@@ -245,59 +251,226 @@ impl ToolyWorkbench {
                 .adapter_dns2
                 .update(cx, |st, cx| st.set_value(dns2, window, cx));
         }
-        self.data.inspector = InspectorTarget::Adapter(name.to_string());
+        self.data.active_tab = GuidedTab::Fix;
+        self.data.fix_topic = Some(FixTopic::Network);
+        self.data.fix_detail = FixDetail::Adapter(name.to_string());
         cx.notify();
     }
 
-    pub fn open_mapi_inspector(
+    pub fn open_pst_wizard(
         &mut self,
-        file_path: &str,
+        source_path: Option<String>,
+        registry_path: Option<String>,
+        display_name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.inputs.pst_dest_dir.read(cx).value().trim().is_empty() {
-            self.inputs
-                .pst_dest_dir
-                .update(cx, |st, cx| st.set_value(r"C:\OutlookBackups", window, cx));
-        }
-        if self
-            .inputs
-            .pst_target_path
-            .read(cx)
-            .value()
-            .trim()
-            .is_empty()
-        {
-            self.inputs.pst_target_path.update(cx, |st, cx| {
-                st.set_value(r"C:\OutlookBackups\NewDefaultStore.pst", window, cx)
+            self.inputs.pst_dest_dir.update(cx, |st, cx| {
+                st.set_value(DEFAULT_OUTLOOK_FOLDER, window, cx)
             });
         }
-        self.data.inspector = InspectorTarget::MapiStore(file_path.to_string());
+        if self.inputs.pst_filename.read(cx).value().trim().is_empty() {
+            self.inputs
+                .pst_filename
+                .update(cx, |st, cx| st.set_value(DEFAULT_PST_FILENAME, window, cx));
+        }
+        self.data.active_tab = GuidedTab::Fix;
+        self.data.fix_topic = Some(FixTopic::Office);
+        self.data.pst_wizard_step = 0;
+        self.data.pst_wizard_action = if source_path.is_some() {
+            PstWizardAction::Relocate
+        } else {
+            PstWizardAction::NewDefaultPst
+        };
+        self.data.fix_detail = FixDetail::PstWizard {
+            source_path,
+            registry_path,
+            display_name: display_name.to_string(),
+        };
         cx.notify();
     }
 
-    /// Runs parallel read-only endpoint inventory and smart diagnostic triage.
+    /// Runs parallel read-only endpoint inventory, smart diagnostic triage, and catalog version detection
+    /// while streaming live step progress and active probe descriptions to the Care scanning view.
     pub fn run_startup_triage(&mut self, cx: &mut Context<Self>) {
+        const TOTAL_SCAN_STEPS: usize = 9;
         self.data.scan_in_progress = true;
-        self.data.scan_status = "Scanning workstation health & inventory...".into();
+        if !matches!(self.data.care_phase, CarePhase::Running { .. }) {
+            self.data.care_phase = CarePhase::Scanning {
+                completed: 0,
+                total: TOTAL_SCAN_STEPS,
+                detail: "Collecting system telemetry (CPU, RAM, disk)...".into(),
+            };
+        }
         cx.notify();
+
+        struct TriageFinishedPayload {
+            telemetry: tooly_core::models::TelemetrySnapshot,
+            findings: Vec<tooly_core::models::DiagnosticFinding>,
+            spooler_status: tooly_core::models::SpoolerServiceStatus,
+            winget_status: tooly_core::models::WingetStatus,
+            installed: Vec<tooly_core::models::WingetInstalledApp>,
+            updates: Vec<tooly_core::models::WingetUpdateItem>,
+            catalog_statuses: Vec<tooly_core::models::CatalogAppStatus>,
+            local_accounts: Vec<tooly_core::models::LocalAccountItem>,
+            adapters: Vec<tooly_core::models::NetworkAdapterInfo>,
+            printers: Vec<tooly_core::models::PrinterInfo>,
+            mapi_stores: Vec<tooly_core::models::MapiDataFileInfo>,
+            storage_est: tooly_core::models::StorageCleanupEstimate,
+            wu_blocked: bool,
+            pnp_audit: Option<tooly_core::models::PointAndPrintPolicyAuditResult>,
+            profile_map: Option<tooly_core::models::UserProfileMap>,
+            office_inventory: tooly_core::models::OfficeC2rInventory,
+        }
+
+        enum TriageStreamEvent {
+            Progress {
+                completed: usize,
+                total: usize,
+                detail: String,
+            },
+            Finished(Box<TriageFinishedPayload>),
+        }
+
+        fn format_active_probes(active: &[&'static str]) -> String {
+            if active.len() <= 3 {
+                active.join(", ")
+            } else {
+                format!(
+                    "{}, {} (+{} more)",
+                    active[0],
+                    active[1],
+                    active.len().saturating_sub(2)
+                )
+            }
+        }
+
+        async fn track_probe<T, F>(
+            label: &'static str,
+            fut: F,
+            active: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+            completed_ctr: Arc<std::sync::atomic::AtomicUsize>,
+            tx: tokio::sync::mpsc::UnboundedSender<TriageStreamEvent>,
+        ) -> T
+        where
+            F: std::future::Future<Output = T>,
+        {
+            let out = fut.await;
+            let done = completed_ctr.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let detail = {
+                let mut guard = active.lock();
+                guard.retain(|&item| item != label);
+                if guard.is_empty() {
+                    "Evaluating diagnostics & app catalog versions...".to_string()
+                } else {
+                    format!("Scanning {}...", format_active_probes(&guard))
+                }
+            };
+            let _ = tx.send(TriageStreamEvent::Progress {
+                completed: done,
+                total: TOTAL_SCAN_STEPS,
+                detail,
+            });
+            out
+        }
 
         let svc = Arc::clone(&self.services);
         let temp_age = self.data.temp_age_hours;
         let rt = svc.rt.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TriageStreamEvent>();
 
         rt.spawn(async move {
             let ct = CancellationToken::new();
             let telemetry = svc.telemetry.get_snapshot_async(ct.clone()).await;
 
-            let (findings, spooler_status, winget_status, updates_res, local_accounts) = tokio::join!(
-                svc.diagnostics.run_triage(&telemetry, &ct),
-                svc.printers.get_spooler_status(&ct),
-                svc.packages.get_winget_status(&ct),
-                svc.packages.get_available_updates(&ct),
-                svc.identity.get_local_accounts(&ct),
+            let active_probes = Arc::new(parking_lot::Mutex::new(vec![
+                "Print Spooler",
+                "Winget",
+                "Installed Apps",
+                "App Updates",
+                "Local Accounts",
+                "Office C2R",
+            ]));
+            let completed_ctr = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+
+            let _ = tx.send(TriageStreamEvent::Progress {
+                completed: 1,
+                total: TOTAL_SCAN_STEPS,
+                detail: "Scanning Print Spooler, Winget, Installed Apps (+3 more)...".into(),
+            });
+
+            let (
+                spooler_status,
+                winget_status,
+                installed_res,
+                updates_res,
+                local_accounts,
+                office_inventory,
+            ) = tokio::join!(
+                track_probe(
+                    "Print Spooler",
+                    svc.printers.get_spooler_status(&ct),
+                    Arc::clone(&active_probes),
+                    Arc::clone(&completed_ctr),
+                    tx.clone(),
+                ),
+                track_probe(
+                    "Winget",
+                    svc.packages.get_winget_status(&ct),
+                    Arc::clone(&active_probes),
+                    Arc::clone(&completed_ctr),
+                    tx.clone(),
+                ),
+                track_probe(
+                    "Installed Apps",
+                    svc.packages.get_installed_applications(&ct),
+                    Arc::clone(&active_probes),
+                    Arc::clone(&completed_ctr),
+                    tx.clone(),
+                ),
+                track_probe(
+                    "App Updates",
+                    svc.packages.get_available_updates(&ct),
+                    Arc::clone(&active_probes),
+                    Arc::clone(&completed_ctr),
+                    tx.clone(),
+                ),
+                track_probe(
+                    "Local Accounts",
+                    svc.identity.get_local_accounts(&ct),
+                    Arc::clone(&active_probes),
+                    Arc::clone(&completed_ctr),
+                    tx.clone(),
+                ),
+                track_probe(
+                    "Office C2R",
+                    svc.office_c2r.detect_installed_office_full(&ct),
+                    Arc::clone(&active_probes),
+                    Arc::clone(&completed_ctr),
+                    tx.clone(),
+                ),
             );
+
+            let installed = installed_res.unwrap_or_default();
+            let updates = updates_res.unwrap_or_default();
+            let findings = svc.diagnostics.evaluate_from_probes(
+                &telemetry,
+                &spooler_status,
+                &winget_status,
+                &updates,
+                &local_accounts,
+            );
+            let catalog_statuses = svc
+                .packages
+                .resolve_catalog_statuses(&installed, &updates, true, &ct)
+                .await;
+
+            let _ = tx.send(TriageStreamEvent::Progress {
+                completed: 8,
+                total: TOTAL_SCAN_STEPS,
+                detail: "Inspecting network adapters, printers, Outlook & storage caches...".into(),
+            });
 
             let svc_blk = Arc::clone(&svc);
             let (adapters, printers, mapi_stores, storage_est, wu_blocked, pnp_audit, profile_map) =
@@ -325,93 +498,119 @@ impl ToolyWorkbench {
                     )
                 });
 
-            let updates = updates_res.unwrap_or_default();
-            let _ = tx.send((
-                telemetry,
-                findings,
-                spooler_status,
-                winget_status,
-                updates,
-                local_accounts,
-                adapters,
-                printers,
-                mapi_stores,
-                storage_est,
-                wu_blocked,
-                pnp_audit,
-                profile_map,
-            ));
+            let _ = tx.send(TriageStreamEvent::Progress {
+                completed: TOTAL_SCAN_STEPS,
+                total: TOTAL_SCAN_STEPS,
+                detail: "Finalizing endpoint health report...".into(),
+            });
+
+            let _ = tx.send(TriageStreamEvent::Finished(Box::new(
+                TriageFinishedPayload {
+                    telemetry,
+                    findings,
+                    spooler_status,
+                    winget_status,
+                    installed,
+                    updates,
+                    catalog_statuses,
+                    local_accounts,
+                    adapters,
+                    printers,
+                    mapi_stores,
+                    storage_est,
+                    wu_blocked,
+                    pnp_audit,
+                    profile_map,
+                    office_inventory,
+                },
+            )));
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok((
-                telemetry,
-                findings,
-                spooler_status,
-                winget_status,
-                updates,
-                local_accounts,
-                adapters,
-                printers,
-                mapi_stores,
-                storage_est,
-                wu_blocked,
-                pnp_audit,
-                profile_map,
-            )) = rx.await
-            {
-                let _ = this.update(cx, |view, cx| {
-                    let count = findings.len();
-                    view.data.telemetry = telemetry;
-                    view.data.findings = findings;
-                    view.data.spooler_status = Some(spooler_status);
-                    view.data.winget_status = Some(winget_status);
-                    view.data.winget_updates = updates;
-                    view.data.local_accounts = local_accounts;
-                    view.data.adapters = adapters;
-                    view.data.printers = printers;
-                    view.data.mapi_stores = mapi_stores;
-                    view.data.storage_estimate = storage_est;
-                    view.data.wu_blocked = wu_blocked;
-                    view.data.pnp_audit = pnp_audit;
-                    view.data.profile_map = profile_map;
-                    view.data.scan_in_progress = false;
-                    view.data.scan_status = format!("Triage complete ({count} finding(s))");
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn start_log_subscription(&self, cx: &mut Context<Self>) {
-        let mut rx = self.services.logger.subscribe();
-        let services = Arc::clone(&self.services);
-        let rt = services.rt.clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                let (tx_one, rx_one) = tokio::sync::oneshot::channel();
-                let mut rx_next = rx.resubscribe();
-                rt.spawn(async move {
-                    let res = rx_next.recv().await;
-                    let _ = tx_one.send(res);
-                });
-                match rx_one.await {
-                    Ok(Ok(entry)) => {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    TriageStreamEvent::Progress {
+                        completed,
+                        total,
+                        detail,
+                    } => {
                         let keep = this
                             .update(cx, |view, cx| {
-                                view.data.push_log(entry);
-                                cx.notify();
+                                if matches!(view.data.care_phase, CarePhase::Scanning { .. }) {
+                                    view.data.care_phase = CarePhase::Scanning {
+                                        completed,
+                                        total,
+                                        detail,
+                                    };
+                                    cx.notify();
+                                }
                             })
                             .is_ok();
                         if !keep {
                             break;
                         }
                     }
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                        rx = services.logger.subscribe();
+                    TriageStreamEvent::Finished(payload) => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.data.telemetry = payload.telemetry;
+                            view.data.findings = payload.findings;
+                            view.data.spooler_status = Some(payload.spooler_status);
+                            view.data.winget_status = Some(payload.winget_status);
+                            view.data.winget_installed = payload.installed;
+                            view.data.winget_updates = payload.updates;
+                            view.data.catalog_statuses = payload.catalog_statuses;
+                            view.data.local_accounts = payload.local_accounts;
+                            view.data.adapters = payload.adapters;
+                            view.data.printers = payload.printers;
+                            view.data.mapi_stores = payload.mapi_stores;
+                            view.data.storage_estimate = payload.storage_est;
+                            view.data.wu_blocked = payload.wu_blocked;
+                            view.data.pnp_audit = payload.pnp_audit;
+                            view.data.profile_map = payload.profile_map;
+                            view.data.office_inventory = Some(payload.office_inventory);
+                            view.data.scan_in_progress = false;
+                            view.data.sync_care_selections();
+                            view.data.prune_up_to_date_bundle_selections();
+                            if matches!(view.data.care_phase, CarePhase::Scanning { .. }) {
+                                view.data.care_phase = CarePhase::Ready;
+                            }
+                            cx.notify();
+                        });
+                        break;
                     }
-                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_log_subscription(&self, cx: &mut Context<Self>) {
+        let mut broadcast_rx = self.services.logger.subscribe();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        self.services.rt.spawn(async move {
+            loop {
+                match broadcast_rx.recv().await {
+                    Ok(entry) => {
+                        if tx.send(entry).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(entry) = rx.recv().await {
+                let keep = this
+                    .update(cx, |view, cx| {
+                        view.data.push_log(entry);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !keep {
+                    break;
                 }
             }
         })
@@ -450,28 +649,68 @@ impl ToolyWorkbench {
         .detach();
     }
 
+    /// Runs a native Windows file/folder dialog on a dedicated STA thread so it never
+    /// spins a nested Win32 modal message loop while GPUI holds a `RefCell<App>` borrow.
+    pub fn pick_path_async(
+        &self,
+        kind: PathPickerKind,
+        target_input: Entity<InputState>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("tooly-file-dialog".into())
+            .spawn(move || {
+                let picked = match kind {
+                    PathPickerKind::Folder => rfd::FileDialog::new().pick_folder(),
+                    PathPickerKind::OpenFile {
+                        filter_name,
+                        extensions,
+                    } => rfd::FileDialog::new()
+                        .add_filter(filter_name, extensions)
+                        .pick_file(),
+                };
+                let _ = tx.send(picked);
+            });
+
+        cx.spawn_in(window, async move |_this, cx| {
+            if let Ok(Some(path)) = rx.await {
+                let s = path.to_string_lossy().into_owned();
+                let _ = cx.update(|window, cx| {
+                    target_input.update(cx, |st, cx| st.set_value(s, window, cx));
+                });
+            }
+        })
+        .detach();
+    }
+
     fn open_popout_log_window(&mut self, cx: &mut Context<Self>) {
         let svc = Arc::clone(&self.services);
         let snapshot = self.data.logs.clone();
-        let bounds = Bounds::centered(None, size(px(780.0), px(460.0)), cx);
-        let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(540.0), px(320.0))),
-            window_background: WindowBackgroundAppearance::MicaBackdrop,
-            titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some("Tooly Live Activity Log".into()),
+        cx.defer(move |cx| {
+            let bounds = Bounds::centered(None, size(px(760.0), px(440.0)), cx);
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(540.0), px(320.0))),
+                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                titlebar: Some(gpui_kit::TitlebarOptions {
+                    title: Some("Tooly Activity Log".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
-        gpui_kit::open_window(opts, cx, move |window, cx| {
-            cx.new(|cx| PopoutLogWindow::new(svc, snapshot, window, cx))
-        })
-        .detach_and_log_err(cx);
+            };
+            gpui_kit::open_window(opts, cx, move |window, cx| {
+                tooly_win::sync_thread_windows_dark_mode(cx.theme().is_dark());
+                cx.new(|cx| PopoutLogWindow::new(svc, snapshot, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.command_palette_open = !self.data.command_palette_open;
+        self.data.palette_selected_idx = 0;
         if self.data.command_palette_open {
             self.inputs
                 .palette_search
@@ -482,6 +721,38 @@ impl ToolyWorkbench {
                 .focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.data.command_palette_open {
+            return;
+        }
+        let query = self.inputs.palette_search.read(cx).value().to_string();
+        let all = build_command_index(&self.data, &self.services);
+        let len = filter_commands(&all, &query).len();
+        if len == 0 {
+            self.data.palette_selected_idx = 0;
+            return;
+        }
+        let cur = self.data.palette_selected_idx.min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.data.palette_selected_idx = next;
+        cx.notify();
+    }
+
+    fn confirm_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.data.command_palette_open {
+            return;
+        }
+        let query = self.inputs.palette_search.read(cx).value().to_string();
+        let all = build_command_index(&self.data, &self.services);
+        let matches = filter_commands(&all, &query);
+        if matches.is_empty() {
+            return;
+        }
+        let idx = self.data.palette_selected_idx.min(matches.len() - 1);
+        let action = matches[idx].action.clone();
+        self.dispatch_action(action, window, cx);
     }
 }
 
@@ -497,323 +768,603 @@ impl Render for ToolyWorkbench {
         let is_dark = t.is_dark();
         let is_admin = self.services.elevation.is_elevated();
         let is_online = self.data.telemetry.network_connected;
-        let nav_expanded = self.data.nav_expanded;
-        let active_ws = self.data.active_workspace;
-        let upd_count = self.data.winget_updates.len();
+        let active_tab = self.data.active_tab;
+        let has_findings = !self.data.findings.is_empty();
+        let has_updates = !self.data.winget_updates.is_empty();
         let rollbacks = self.services.atomic_registry.session_rollbacks();
-        let rollback_count = rollbacks.len();
-        let drawer_open = self.data.drawer_open;
+        let active_rb_count = rollbacks.iter().filter(|r| !r.rolled_back).count();
+        let sheet_open = self.data.sheet != SheetKind::None;
         let palette_open = self.data.command_palette_open;
-        let banner = self.data.completion_banner.clone();
+        let bounded_canvas = active_tab == GuidedTab::Apps
+            || (active_tab == GuidedTab::Fix
+                && self.data.fix_topic == Some(FixTopic::Printers)
+                && self.data.fix_detail == FixDetail::None);
+        let host_name = self
+            .data
+            .telemetry
+            .computer_name
+            .clone()
+            .unwrap_or_else(|| "Workstation".into());
+        let running_banner = self.data.active_op.as_ref().and_then(|op| {
+            // Care tab already renders its own live ProgressCircle ring when CarePhase::Running
+            if active_tab == GuidedTab::Care
+                && matches!(self.data.care_phase, CarePhase::Running { .. })
+            {
+                None
+            } else {
+                Some(format!(
+                    "{} ({}s)",
+                    op.name,
+                    op.started_at.elapsed().as_secs()
+                ))
+            }
+        });
 
-        let workspace_content = match active_ws {
-            WorkspaceDomain::Overview => render_overview(self, window, cx).into_any_element(),
-            WorkspaceDomain::System => render_system(self, window, cx).into_any_element(),
-            WorkspaceDomain::Apps => render_apps(self, window, cx).into_any_element(),
-            WorkspaceDomain::Identity => render_identity(self, window, cx).into_any_element(),
+        let page_content = match active_tab {
+            GuidedTab::Care => render_care(self, window, cx).into_any_element(),
+            GuidedTab::Fix => render_fix(self, window, cx).into_any_element(),
+            GuidedTab::Apps => render_apps(self, window, cx).into_any_element(),
+            GuidedTab::Backup => render_backup(self, window, cx).into_any_element(),
+            GuidedTab::Admin => render_admin(self, window, cx).into_any_element(),
         };
-        let inspector = render_inspector(self, window, cx);
 
-        let nav_items: [(WorkspaceDomain, &'static str, IconName); 4] = [
-            (
-                WorkspaceDomain::Overview,
-                "Overview",
-                IconName::LayoutDashboard,
-            ),
-            (WorkspaceDomain::System, "System", IconName::Cpu),
-            (WorkspaceDomain::Apps, "Apps", IconName::Settings),
-            (WorkspaceDomain::Identity, "Identity", IconName::User),
+        let rail_items: [(GuidedTab, &'static str, Lucide, bool); 5] = [
+            (GuidedTab::Care, "Care", Lucide::HeartPulse, has_findings),
+            (GuidedTab::Fix, "Fix", Lucide::Stethoscope, false),
+            (GuidedTab::Apps, "Apps", Lucide::Package, has_updates),
+            (GuidedTab::Backup, "Backup", Lucide::HardDriveUpload, false),
+            (GuidedTab::Admin, "Admin", Lucide::UserShield, false),
         ];
 
-        div()
-            .id("tooly-workbench-root")
+        let mut root = div()
+            .id("tooly-guided-root")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleActivityDrawer, _, cx| {
-                this.data.drawer_open = !this.data.drawer_open;
+                this.data.sheet = if this.data.sheet == SheetKind::None {
+                    SheetKind::Activity
+                } else {
+                    SheetKind::None
+                };
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
                 if this.data.command_palette_open {
                     this.data.command_palette_open = false;
-                } else if this.data.inspector != InspectorTarget::None {
-                    this.data.inspector = InspectorTarget::None;
-                } else if this.data.drawer_open {
-                    this.data.drawer_open = false;
+                } else if this.data.sheet != SheetKind::None {
+                    this.data.sheet = SheetKind::None;
+                } else if this.data.active_tab == GuidedTab::Fix {
+                    if this.data.fix_detail != FixDetail::None {
+                        this.data.fix_detail = FixDetail::None;
+                    } else if this.data.fix_topic.is_some() {
+                        this.data.fix_topic = None;
+                    }
+                } else if this.data.active_tab == GuidedTab::Admin
+                    && this.data.admin_detail != crate::state::AdminDetail::None
+                {
+                    this.data.admin_detail = crate::state::AdminDetail::None;
                 }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PaletteUp, _, cx| {
+                this.move_palette_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PaletteDown, _, cx| {
+                this.move_palette_selection(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PaletteConfirm, w, cx| {
+                this.confirm_palette_selection(w, cx);
             }))
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(t.background.opacity(if is_dark { 0.80 } else { 0.86 }))
-            .text_color(t.foreground)
-            // 1. Top Header Bar (48px)
+            .text_color(t.foreground);
+
+        if palette_open {
+            root = root.key_context("CommandPalette");
+        }
+
+        root
+            // 1. Frameless Integrated 34px Windows 11 Mica TitleBar
             .child(
-                div()
-                    .h(px(48.0))
-                    .px(px(12.0))
-                    .border_b_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                Button::new("hdr-nav-toggle")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(if nav_expanded {
-                                        IconName::PanelLeftClose
-                                    } else {
-                                        IconName::PanelLeftOpen
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.nav_expanded = !this.data.nav_expanded;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().text_base().font_bold().child("Tooly"))
-                            .child(subtle_chip("v1.0", cx)),
-                    )
-                    .child(
-                        div()
-                            .id("hdr-cmd-palette-trigger")
-                            .w(px(340.0))
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(t.secondary.opacity(0.75))
-                            .border_1()
-                            .border_color(t.border)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_palette(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(IconName::Search)
-                                    .child("Search actions, error codes, devices..."),
-                            )
-                            .child(subtle_chip("Ctrl+K", cx)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(pill(
-                                if is_admin { "Admin" } else { "Standard" },
-                                if is_admin {
-                                    rgb(0x064E3B).into()
+                TitleBar::new().child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pr(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(icon_sized(Lucide::ShieldCheck, 15.0, color_primary(cx)))
+                                .child(div().text_xs().font_bold().child("Tooly"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_color(t.muted_foreground)
+                                        .child(host_name),
+                                ),
+                        )
+                        .child(
+                            // Stop MouseDown propagation before it bubbles into TitleBar's
+                            // HTCAPTION drag region so Windows does not hijack clicks into
+                            // DefWindowProcW(WM_NCLBUTTONDOWN, HTCAPTION) and swallow MouseUp.
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .on_any_mouse_down(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .id("tb-quick-search")
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.secondary.opacity(0.72))
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_palette(w, cx);
+                                        }))
+                                        .child(icon_sized(Lucide::Search, 12.0, t.muted_foreground))
+                                        .child(
+                                            div()
+                                                .font_family(t.mono_font_family.clone())
+                                                .child("Ctrl K"),
+                                        ),
+                                )
+                                .child(status_dot(if is_admin && is_online {
+                                    color_success(cx)
                                 } else {
-                                    rgb(0x78350F).into()
-                                },
-                                if is_admin {
-                                    rgb(0x4ADE80).into()
-                                } else {
-                                    rgb(0xFDE047).into()
-                                },
-                            ))
-                            .child(pill(
-                                if is_online { "Online" } else { "Offline" },
-                                if is_online {
-                                    rgb(0x0C4A6E).into()
-                                } else {
-                                    rgb(0x1E293B).into()
-                                },
-                                if is_online {
-                                    rgb(0x38BDF8).into()
-                                } else {
-                                    rgb(0x94A3B8).into()
-                                },
-                            ))
-                            .child(
-                                Button::new("hdr-theme-toggle")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(if is_dark {
-                                        IconName::Sun
-                                    } else {
-                                        IconName::Moon
-                                    })
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        let next = if is_dark {
-                                            ThemeMode::Light
-                                        } else {
-                                            ThemeMode::Dark
-                                        };
-                                        Theme::change(next, Some(window), cx);
-                                    })),
-                            ),
-                    ),
+                                    color_warning(cx)
+                                }))
+                                .child(
+                                    Button::new("tb-theme")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(if is_dark { Lucide::Sun } else { Lucide::Moon })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            let next = if cx.theme().is_dark() {
+                                                ThemeMode::Light
+                                            } else {
+                                                ThemeMode::Dark
+                                            };
+                                            Theme::change(next, Some(window), cx);
+                                            tooly_win::sync_thread_windows_dark_mode(
+                                                next.is_dark(),
+                                            );
+                                            this.services.logger.info(
+                                                "UI",
+                                                format!(
+                                                    "Switched appearance to {} theme.",
+                                                    if next.is_dark() { "Dark" } else { "Light" }
+                                                ),
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                ),
             )
-            // 2. Sticky Completion Banner (non-modal operation result feedback)
-            .children(banner.map(|(ok, msg)| {
-                div()
-                    .px(px(14.0))
-                    .py(px(6.0))
-                    .bg(if ok { banner_ok_bg() } else { banner_err_bg() })
-                    .text_color(rgb(0xFFFFFF))
-                    .text_xs()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(div().flex_1().child(msg))
-                    .child(
-                        Button::new("banner-dismiss")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.data.completion_banner = None;
-                                cx.notify();
-                            })),
-                    )
-            }))
-            // 3. Center Row: Slim 4-Item Nav Rail + Scrollable Workspace Canvas + Right Inspector
+            // 2. Main Body: Slim 80px 5-Verb Icon Rail + Centered Visual Canvas
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .child(
-                        // Left Slim Nav Rail
+                        // Left 80px 5-Verb Rail
                         div()
-                            .w(px(if nav_expanded { 184.0 } else { 54.0 }))
+                            .w(px(80.0))
                             .h_full()
                             .border_r_1()
                             .border_color(t.border)
-                            .p(px(8.0))
+                            .bg(t.secondary.opacity(if is_dark { 0.28 } else { 0.45 }))
+                            .py(px(12.0))
+                            .px(px(8.0))
                             .flex()
                             .flex_col()
                             .justify_between()
-                            .child(div().flex().flex_col().gap(px(4.0)).children(
-                                nav_items.into_iter().map(|(ws, label, icon)| {
-                                    let selected = ws == active_ws;
-                                    let badge = if ws == WorkspaceDomain::Apps && upd_count > 0 {
-                                        Some(format!("{upd_count}"))
-                                    } else {
-                                        None
-                                    };
+                            .child(div().flex().flex_col().gap(px(5.0)).children(
+                                rail_items.into_iter().map(|(tab, label, ico, has_dot)| {
+                                    let active = tab == active_tab;
                                     div()
-                                        .id(SharedString::from(format!("nav-ws-{label}")))
-                                        .px(px(10.0))
+                                        .id(SharedString::from(format!("rail-{label}")))
+                                        .relative()
+                                        .w_full()
                                         .py(px(8.0))
-                                        .rounded(px(6.0))
+                                        .rounded(px(9.0))
                                         .cursor_pointer()
-                                        .bg(if selected {
-                                            t.primary.opacity(0.18)
+                                        .bg(if active {
+                                            color_primary(cx)
                                         } else {
                                             t.transparent
                                         })
-                                        .text_color(if selected { t.primary } else { t.foreground })
+                                        .text_color(if active {
+                                            t.primary_foreground
+                                        } else {
+                                            t.muted_foreground
+                                        })
                                         .flex()
+                                        .flex_col()
                                         .items_center()
-                                        .justify_between()
+                                        .gap(px(4.0))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.data.active_workspace = ws;
-                                            this.data.inspector = InspectorTarget::None;
+                                            this.data.active_tab = tab;
                                             cx.notify();
                                         }))
-                                        .child(
+                                        .child(icon_sized(
+                                            ico,
+                                            17.0,
+                                            if active {
+                                                t.primary_foreground
+                                            } else {
+                                                t.muted_foreground
+                                            },
+                                        ))
+                                        .child(div().text_xs().font_medium().child(label))
+                                        .children((has_dot && !active).then(|| {
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(icon)
-                                                .children(nav_expanded.then(|| {
-                                                    div().text_sm().font_medium().child(label)
-                                                })),
-                                        )
-                                        .children((nav_expanded && badge.is_some()).then(|| {
-                                            pill(
-                                                badge.unwrap_or_default(),
-                                                rgb(0x0C4A6E).into(),
-                                                rgb(0x38BDF8).into(),
-                                            )
+                                                .absolute()
+                                                .top(px(6.0))
+                                                .right(px(8.0))
+                                                .child(status_dot(color_primary(cx)))
                                         }))
                                 }),
                             ))
+                            // Bottom Rail Utility Buttons (Undo Rollbacks + Activity Log)
                             .child(
                                 div()
-                                    .id("nav-rollbacks")
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .bg(t.secondary.opacity(0.55))
+                                    .pt(px(10.0))
+                                    .border_t_1()
+                                    .border_color(t.border)
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.drawer_open = true;
-                                        this.data.drawer_tab = DrawerTab::Rollbacks;
-                                        cx.notify();
-                                    }))
+                                    .flex_col()
+                                    .gap(px(4.0))
                                     .child(
                                         div()
+                                            .id("rail-undo")
+                                            .relative()
+                                            .w_full()
+                                            .py(px(6.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .text_color(t.muted_foreground)
                                             .flex()
+                                            .flex_col()
                                             .items_center()
-                                            .gap(px(8.0))
-                                            .child(IconName::Undo)
-                                            .children(nav_expanded.then(|| {
-                                                div().text_xs().font_medium().child("Rollbacks")
+                                            .gap(px(2.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.data.sheet = SheetKind::Rollbacks;
+                                                cx.notify();
+                                            }))
+                                            .child(icon_sized(
+                                                Lucide::Undo2,
+                                                15.0,
+                                                t.muted_foreground,
+                                            ))
+                                            .child(div().text_xs().child("Undo"))
+                                            .children((active_rb_count > 0).then(|| {
+                                                div()
+                                                    .absolute()
+                                                    .top(px(5.0))
+                                                    .right(px(10.0))
+                                                    .child(status_dot(color_warning(cx)))
                                             })),
                                     )
-                                    .children(
-                                        (nav_expanded && rollback_count > 0)
-                                            .then(|| subtle_chip(format!("{rollback_count}"), cx)),
+                                    .child(
+                                        div()
+                                            .id("rail-log")
+                                            .w_full()
+                                            .py(px(6.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .text_color(t.muted_foreground)
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.data.sheet = SheetKind::Activity;
+                                                cx.notify();
+                                            }))
+                                            .child(icon_sized(
+                                                Lucide::Terminal,
+                                                15.0,
+                                                t.muted_foreground,
+                                            ))
+                                            .child(div().text_xs().child("Log")),
                                     ),
                             ),
                     )
+                    // Main Centered Canvas + Floating Live Activity Pill when busy
                     .child(
-                        // Main Scrollable Workspace Canvas
                         div()
-                            .id("workspace-canvas-scroll")
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .overflow_y_scrollbar()
-                            .p(px(16.0))
-                            .child(workspace_content),
-                    )
-                    .children(inspector),
+                            .flex()
+                            .flex_col()
+                            .child(if bounded_canvas {
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .p(px(18.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(page_content)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("guided-canvas-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .p(px(20.0))
+                                    .child(page_content)
+                                    .into_any_element()
+                            })
+                            .children(running_banner.map(|op_text| {
+                                div()
+                                    .mx(px(18.0))
+                                    .mb(px(12.0))
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.popover)
+                                    .border_1()
+                                    .border_color(color_primary(cx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div().w(px(64.0)).child(
+                                                    Progress::new("live-pill-bar")
+                                                        .xsmall()
+                                                        .loading(true),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .child(op_text),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("live-pill-cancel")
+                                            .xsmall()
+                                            .danger()
+                                            .icon(Lucide::Ban)
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(op) = &this.data.active_op {
+                                                    op.cancel_token.cancel();
+                                                    this.services.logger.warn(
+                                                        "Workbench",
+                                                        format!("Cancelled '{}'.", op.name),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                            })),
+                    ),
             )
-            // 4. Collapsible Activity & 1-Click Rollback Drawer (Ctrl+J)
-            .children(drawer_open.then(|| self.render_drawer(&rollbacks, cx)))
-            // 5. Bottom 34px Global Status Bar
-            .child(self.render_status_bar(rollback_count, cx))
-            // 6. Floating Centered Ctrl+K Command Palette Overlay
+            // 3. Slide-Over Right Sheet (Specs / Activity Log / Registry Rollbacks)
+            .children(sheet_open.then(|| self.render_sheet(&rollbacks, cx)))
+            // 4. Floating Keyboard-Navigable Ctrl+K Command Palette
             .children(palette_open.then(|| self.render_command_palette(cx)))
     }
 }
 
 impl ToolyWorkbench {
-    fn render_drawer(
+    fn render_sheet(
         &self,
         rollbacks: &[tooly_core::models::RollbackRecord],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = cx.theme().clone();
-        let tab = self.data.drawer_tab;
+        let kind = self.data.sheet;
+        let busy = self.data.is_busy();
+        let active_rb = rollbacks.iter().filter(|r| !r.rolled_back).count();
+
+        div()
+            .id("sheet-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgb(0x000000).opacity(0.36))
+            .flex()
+            .justify_end()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.data.sheet = SheetKind::None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("sheet-panel")
+                    .w(px(380.0))
+                    .h_full()
+                    .bg(t.popover)
+                    .border_l_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // Sheet Header
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(if kind == SheetKind::Specs {
+                                div().text_xs().font_semibold().child("Specs").into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        Button::new("sh-tab-log")
+                                            .xsmall()
+                                            .with_variant(if kind == SheetKind::Activity {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                            })
+                                            .label(format!("Log ({})", self.data.logs.len()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.data.sheet = SheetKind::Activity;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sh-tab-rb")
+                                            .xsmall()
+                                            .with_variant(if kind == SheetKind::Rollbacks {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                            })
+                                            .label(format!("Undo ({active_rb})"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.data.sheet = SheetKind::Rollbacks;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children((kind == SheetKind::Activity).then(|| {
+                                        Button::new("sh-popout")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(Lucide::ExternalLink)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_popout_log_window(cx);
+                                            }))
+                                    }))
+                                    .child(
+                                        Button::new("sh-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(Lucide::Close)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.data.sheet = SheetKind::None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(match kind {
+                        SheetKind::Specs => self.render_specs_sheet(cx).into_any_element(),
+                        SheetKind::Activity => self.render_log_sheet(cx).into_any_element(),
+                        SheetKind::Rollbacks => {
+                            self.render_rollbacks_sheet(rollbacks, busy, cx).into_any_element()
+                        }
+                        SheetKind::None => div().into_any_element(),
+                    }),
+            )
+    }
+
+    fn render_specs_sheet(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let snap = &self.data.telemetry;
+        let rows = [
+            ("Host", snap.computer_name.as_deref().unwrap_or("N/A")),
+            ("OS", snap.os_description.as_str()),
+            ("Build", snap.os_build.as_str()),
+            ("Uptime", snap.system_uptime.as_deref().unwrap_or("N/A")),
+            (
+                "Domain",
+                snap.domain_or_workgroup.as_deref().unwrap_or("N/A"),
+            ),
+            ("User", snap.current_user.as_deref().unwrap_or("N/A")),
+            (
+                "Hardware",
+                snap.system_manufacturer_model.as_deref().unwrap_or("N/A"),
+            ),
+            ("CPU", snap.cpu_model_name.as_deref().unwrap_or("N/A")),
+            ("GPU", snap.gpu_model_name.as_deref().unwrap_or("N/A")),
+            ("BIOS", snap.bios_and_serial.as_deref().unwrap_or("N/A")),
+            (
+                "Adapter",
+                snap.primary_network_adapter.as_deref().unwrap_or("Offline"),
+            ),
+            ("IPv4", snap.ipv4_address.as_deref().unwrap_or("N/A")),
+            ("Gateway", snap.default_gateway.as_deref().unwrap_or("N/A")),
+            ("DNS", snap.dns_servers.as_deref().unwrap_or("N/A")),
+            (
+                "Drives",
+                snap.all_drives_summary.as_deref().unwrap_or("N/A"),
+            ),
+        ];
+
+        div()
+            .id("sheet-specs-scroll")
+            .flex_1()
+            .overflow_y_scrollbar()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .children(rows.into_iter().map(|(k, v)| {
+                div()
+                    .py(px(7.0))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .text_xs()
+                    .child(div().text_color(t.muted_foreground).child(k))
+                    .child(
+                        div()
+                            .font_family(t.mono_font_family.clone())
+                            .truncate()
+                            .child(v.to_string()),
+                    )
+            }))
+    }
+
+    fn render_log_sheet(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
         let query = self
             .inputs
             .log_search
@@ -822,9 +1373,8 @@ impl ToolyWorkbench {
             .to_string()
             .to_ascii_lowercase();
         let level_filter = self.data.log_level_filter;
-        let busy = self.data.is_busy();
 
-        let filtered_logs: Vec<_> = self
+        let filtered: Vec<_> = self
             .data
             .logs
             .iter()
@@ -842,96 +1392,53 @@ impl ToolyWorkbench {
         let level_buttons: [(&'static str, Option<LogLevel>); 5] = [
             ("All", None),
             ("Info", Some(LogLevel::Info)),
-            ("Success", Some(LogLevel::Success)),
+            ("OK", Some(LogLevel::Success)),
             ("Warn", Some(LogLevel::Warning)),
-            ("Error", Some(LogLevel::Error)),
+            ("Err", Some(LogLevel::Error)),
         ];
 
         div()
-            .h(px(220.0))
-            .border_t_1()
-            .border_color(t.border)
-            .bg(t.background.opacity(0.92))
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
                     .border_b_1()
                     .border_color(t.border)
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                Button::new("drw-tab-console")
-                                    .xsmall()
-                                    .with_variant(if tab == DrawerTab::Console {
-                                        gpui_kit::component::button::ButtonVariant::Primary
-                                    } else {
-                                        gpui_kit::component::button::ButtonVariant::Ghost
-                                    })
-                                    .icon(IconName::SquareTerminal)
-                                    .label(format!("Console ({})", self.data.logs.len()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.drawer_tab = DrawerTab::Console;
+                            .justify_between()
+                            .child(div().flex().gap(px(4.0)).children(
+                                level_buttons.into_iter().map(|(lbl, lvl)| {
+                                    let active = level_filter == lvl;
+                                    let mut b =
+                                        Button::new(SharedString::from(format!("sh-lvl-{lbl}")))
+                                            .xsmall()
+                                            .label(lbl);
+                                    b = if active { b.secondary() } else { b.ghost() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.data.log_level_filter = lvl;
                                         cx.notify();
-                                    })),
-                            )
+                                    }))
+                                }),
+                            ))
                             .child(
-                                Button::new("drw-tab-rb")
-                                    .xsmall()
-                                    .with_variant(if tab == DrawerTab::Rollbacks {
-                                        gpui_kit::component::button::ButtonVariant::Primary
-                                    } else {
-                                        gpui_kit::component::button::ButtonVariant::Ghost
-                                    })
-                                    .icon(IconName::Undo)
-                                    .label(format!("Session Rollbacks ({})", rollbacks.len()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.drawer_tab = DrawerTab::Rollbacks;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children((tab == DrawerTab::Console).then(|| {
                                 div()
                                     .flex()
-                                    .items_center()
                                     .gap(px(4.0))
-                                    .children(level_buttons.into_iter().map(|(lbl, lvl)| {
-                                        let active = level_filter == lvl;
-                                        let mut b = Button::new(SharedString::from(format!(
-                                            "drw-lvl-{lbl}"
-                                        )))
-                                        .xsmall()
-                                        .label(lbl);
-                                        b = if active { b.secondary() } else { b.ghost() };
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.data.log_level_filter = lvl;
-                                            cx.notify();
-                                        }))
-                                    }))
                                     .child(
-                                        div()
-                                            .w(px(150.0))
-                                            .child(Input::new(&self.inputs.log_search).xsmall()),
-                                    )
-                                    .child(
-                                        Button::new("drw-copy")
+                                        Button::new("sh-log-copy")
                                             .xsmall()
                                             .ghost()
-                                            .icon(IconName::Copy)
+                                            .icon(Lucide::Copy)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let text = this
                                                     .data
@@ -954,120 +1461,120 @@ impl ToolyWorkbench {
                                             })),
                                     )
                                     .child(
-                                        Button::new("drw-clear")
+                                        Button::new("sh-log-clear")
                                             .xsmall()
                                             .ghost()
-                                            .icon(IconName::Delete)
+                                            .icon(Lucide::Delete)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.data.clear_logs();
                                                 cx.notify();
                                             })),
-                                    )
-                            }))
-                            .child(
-                                Button::new("drw-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.drawer_open = false;
-                                        cx.notify();
-                                    })),
+                                    ),
                             ),
-                    ),
+                    )
+                    .child(Input::new(&self.inputs.log_search).xsmall()),
             )
-            .child(match tab {
-                DrawerTab::Console => div()
-                    .id("drawer-console-scroll")
+            .child(
+                div()
+                    .id("sheet-log-scroll")
                     .flex_1()
                     .overflow_y_scrollbar()
-                    .p(px(8.0))
-                    .font_family(t.mono_font_family.clone())
-                    .text_xs()
-                    .children(filtered_logs.into_iter().map(|entry| {
-                        let (bg, fg) = log_level_colors(entry.level);
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(6.0))
-                            .py(px(1.5))
-                            .child(
-                                div()
-                                    .text_color(t.muted_foreground)
-                                    .child(entry.timestamp.format("%H:%M:%S%.3f").to_string()),
-                            )
-                            .child(pill(entry.level.as_tag(), bg, fg))
-                            .child(
-                                div()
-                                    .text_color(t.muted_foreground)
-                                    .child(format!("[{}]", entry.component)),
-                            )
-                            .child(div().flex_1().child(entry.message))
-                    }))
-                    .into_any_element(),
-                DrawerTab::Rollbacks => div()
-                    .id("drawer-rollbacks-scroll")
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .p(px(8.0))
+                    .p(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .children(if rollbacks.is_empty() {
-                        vec![
-                            div()
-                                .text_xs()
-                                .text_color(t.muted_foreground)
-                                .p(px(8.0))
-                                .child("No registry snapshots recorded yet in this session.")
-                                .into_any_element(),
-                        ]
-                    } else {
-                        rollbacks
-                            .iter()
-                            .rev()
-                            .map(|rec| {
-                                let rid = rec.id.clone();
+                    .gap(px(6.0))
+                    .children(filtered.into_iter().map(|entry| {
+                        let (bg, fg) = log_level_colors(entry.level, cx);
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(t.secondary.opacity(0.45))
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .bg(t.secondary.opacity(0.6))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .font_family(t.mono_font_family.clone())
+                                    .child(div().text_color(t.muted_foreground).child(format!(
+                                        "{} [{}]",
+                                        entry.timestamp.format("%H:%M:%S"),
+                                        entry.component
+                                    )))
+                                    .child(pill(entry.level.as_tag(), bg, fg)),
+                            )
+                            .child(div().text_xs().child(entry.message))
+                    })),
+            )
+    }
+
+    fn render_rollbacks_sheet(
+        &self,
+        rollbacks: &[tooly_core::models::RollbackRecord],
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = cx.theme().clone();
+        div()
+            .id("sheet-rb-scroll")
+            .flex_1()
+            .overflow_y_scrollbar()
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .children(if rollbacks.is_empty() {
+                vec![
+                    div()
+                        .py(px(24.0))
+                        .text_center()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child("No snapshots yet")
+                        .into_any_element(),
+                ]
+            } else {
+                rollbacks
+                    .iter()
+                    .rev()
+                    .map(|rec| {
+                        let rid = rec.id.clone();
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(t.secondary.opacity(0.45))
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().text_xs().font_semibold().child(format!(
-                                                "[{}] {}",
-                                                rec.created_at.format("%H:%M:%S"),
-                                                rec.description
-                                            )))
-                                            .child(
-                                                div()
-                                                    .font_family(t.mono_font_family.clone())
-                                                    .text_xs()
-                                                    .text_color(t.muted_foreground)
-                                                    .child(rec.key_path.clone()),
-                                            ),
+                                            .text_xs()
+                                            .font_semibold()
+                                            .truncate()
+                                            .child(rec.description.clone()),
                                     )
                                     .child(if rec.rolled_back {
-                                        pill(
-                                            "Rolled Back",
-                                            rgb(0x064E3B).into(),
-                                            rgb(0x4ADE80).into(),
-                                        )
-                                        .into_any_element()
+                                        icon_sized(Lucide::Check, 14.0, color_success(cx))
+                                            .into_any_element()
                                     } else {
-                                        Button::new(SharedString::from(format!("rb-btn-{rid}")))
+                                        Button::new(SharedString::from(format!("sh-rb-{rid}")))
                                             .xsmall()
                                             .warning()
                                             .disabled(busy)
-                                            .icon(IconName::Undo)
-                                            .label("Rollback")
+                                            .label("Undo")
                                             .on_click(cx.listener(move |this, _, w, cx| {
                                                 this.dispatch_action(
                                                     ToolyAction::RollbackRegistryRecord(
@@ -1078,128 +1585,20 @@ impl ToolyWorkbench {
                                                 );
                                             }))
                                             .into_any_element()
-                                    })
-                                    .into_any_element()
-                            })
-                            .collect()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(t.mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .truncate()
+                                    .child(rec.key_path.clone()),
+                            )
+                            .into_any_element()
                     })
-                    .into_any_element(),
+                    .collect()
             })
-    }
-
-    fn render_status_bar(&self, rollback_count: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        let active_label = self
-            .data
-            .active_op
-            .as_ref()
-            .map(|op| format!("{} ({}s)", op.name, op.started_at.elapsed().as_secs()));
-        let is_busy = active_label.is_some();
-        let err_cnt = self.data.error_count;
-        let warn_cnt = self.data.warning_count;
-        let status_text = if self.data.scan_in_progress {
-            self.data.scan_status.clone()
-        } else {
-            self.data.latest_log_line.clone()
-        };
-
-        div()
-            .h(px(34.0))
-            .px(px(10.0))
-            .border_t_1()
-            .border_color(t.border)
-            .bg(t.secondary.opacity(0.65))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .children(is_busy.then(|| {
-                        div()
-                            .w(px(72.0))
-                            .child(Progress::new("sb-busy").xsmall().loading(true))
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_xs()
-                            .text_color(if is_busy {
-                                t.foreground
-                            } else {
-                                t.muted_foreground
-                            })
-                            .child(active_label.unwrap_or(status_text)),
-                    )
-                    .children(is_busy.then(|| {
-                        Button::new("sb-cancel-op")
-                            .xsmall()
-                            .danger()
-                            .icon(IconName::Ban)
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(op) = &this.data.active_op {
-                                    op.cancel_token.cancel();
-                                    this.services.logger.warn(
-                                        "Workbench",
-                                        format!("Cancellation requested for '{}'.", op.name),
-                                    );
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children((err_cnt > 0).then(|| {
-                        pill(
-                            format!("{err_cnt} Err"),
-                            rgb(0x7F1D1D).into(),
-                            rgb(0xFCA5A5).into(),
-                        )
-                    }))
-                    .children((warn_cnt > 0).then(|| {
-                        pill(
-                            format!("{warn_cnt} Warn"),
-                            rgb(0x78350F).into(),
-                            rgb(0xFDE047).into(),
-                        )
-                    }))
-                    .children(
-                        (rollback_count > 0)
-                            .then(|| subtle_chip(format!("{rollback_count} Rollbacks"), cx)),
-                    )
-                    .child(
-                        Button::new("sb-console-tog")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::SquareTerminal)
-                            .label("Console (Ctrl+J)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.data.drawer_open = !this.data.drawer_open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("sb-popout")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::ExternalLink)
-                            .label("Pop Out")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_popout_log_window(cx);
-                            })),
-                    ),
-            )
     }
 
     fn render_command_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1210,16 +1609,21 @@ impl ToolyWorkbench {
             .into_iter()
             .cloned()
             .collect();
+        let sel_idx = if matches.is_empty() {
+            0
+        } else {
+            self.data.palette_selected_idx.min(matches.len() - 1)
+        };
 
         div()
             .id("cmd-palette-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgb(0x000000).opacity(0.45))
+            .bg(rgb(0x000000).opacity(0.42))
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(64.0))
+            .pt(px(58.0))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.data.command_palette_open = false;
                 cx.notify();
@@ -1227,19 +1631,17 @@ impl ToolyWorkbench {
             .child(
                 div()
                     .id("cmd-palette-panel")
-                    .w(px(580.0))
-                    .max_h(px(460.0))
+                    .w(px(540.0))
+                    .max_h(px(430.0))
                     .bg(t.popover)
                     .border_1()
                     .border_color(t.border)
-                    .rounded(px(10.0))
+                    .rounded(px(12.0))
                     .p(px(10.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .on_click(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -1250,16 +1652,7 @@ impl ToolyWorkbench {
                                     .flex_1()
                                     .child(Input::new(&self.inputs.palette_search).small()),
                             )
-                            .child(
-                                Button::new("cmd-pal-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.command_palette_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(subtle_chip("Esc", cx)),
                     )
                     .child(
                         div()
@@ -1272,10 +1665,11 @@ impl ToolyWorkbench {
                             .children(if matches.is_empty() {
                                 vec![
                                     div()
-                                        .p(px(12.0))
+                                        .p(px(16.0))
+                                        .text_center()
                                         .text_xs()
                                         .text_color(t.muted_foreground)
-                                        .child("No matching actions, error codes, or devices.")
+                                        .child("No matches")
                                         .into_any_element(),
                                 ]
                             } else {
@@ -1284,12 +1678,13 @@ impl ToolyWorkbench {
                                     .enumerate()
                                     .map(|(idx, entry)| {
                                         let act = entry.action.clone();
+                                        let is_sel = idx == sel_idx;
                                         div()
                                             .id(("cmd-row", idx))
                                             .px(px(10.0))
                                             .py(px(7.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.secondary.opacity(0.45))
+                                            .rounded(px(7.0))
+                                            .bg(if is_sel { t.secondary } else { t.transparent })
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
@@ -1305,7 +1700,7 @@ impl ToolyWorkbench {
                                                     .min_w_0()
                                                     .child(
                                                         div()
-                                                            .text_sm()
+                                                            .text_xs()
                                                             .font_medium()
                                                             .truncate()
                                                             .child(entry.title),

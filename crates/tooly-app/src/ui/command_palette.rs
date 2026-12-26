@@ -1,48 +1,155 @@
 use crate::services::AppServices;
 use crate::state::{
-    AppData, AppsSegment, CommandEntry, IdentitySegment, InspectorTarget, SystemSegment,
-    ToolyAction,
+    AdminDetail, AdminSection, AppData, AppsMode, BackupMode, CommandEntry, FixDetail, FixTopic,
+    GuidedTab, SheetKind, ToolyAction,
 };
-use tooly_core::domains::PRINTER_ERROR_CATALOG;
-use tooly_core::models::{PointAndPrintPreset, PrinterRemediationRole, WorkspaceDomain};
+use tooly_core::domains::all_printer_role_fixes;
+use tooly_core::models::{
+    AppVersionState, OfficeCleanUninstallOptions, PointAndPrintPreset, PrinterRemediationRole,
+};
 
 /// Builds the full searchable command index powering the `Ctrl+K` Command Palette.
 pub fn build_command_index(data: &AppData, services: &AppServices) -> Vec<CommandEntry> {
     let mut cmds = vec![
-        // Workspaces & Playbooks
+        // Primary Guided Tabs & Sheets
         cmd(
-            "Overview & Smart Triage",
-            "Jump to live telemetry and diagnostic findings",
-            "Navigation",
-            "home dashboard triage health",
-            ToolyAction::SwitchWorkspace(WorkspaceDomain::Overview),
+            "Care",
+            "Endpoint health score, findings, and one-click batch fix",
+            "Tab",
+            "home care triage health score scan",
+            ToolyAction::SwitchTab(GuidedTab::Care),
         ),
         cmd(
-            "Re-Run Endpoint Triage",
-            "Re-scan OS, Spooler, Outlook, Winget, and Domain health",
-            "Diagnostics",
-            "scan refresh audit check",
+            "Scan Endpoint",
+            "Re-run diagnostics, inventory, and catalog version check",
+            "Care",
+            "scan refresh audit check triage",
             ToolyAction::RefreshAllTriage,
         ),
         cmd(
-            "Playbook: Endpoint Health Tune-Up",
-            "DISM + SFC -> Unified Storage Cleanup -> Winget Upgrade All",
-            "Playbook",
-            "tuneup repair full maintenance",
+            "Endpoint Tune-Up",
+            "DISM + SFC -> Unified Cleanup -> Winget Upgrade All",
+            "Care",
+            "tuneup playbook repair maintenance",
             ToolyAction::PlaybookEndpointTuneUp,
         ),
         cmd(
-            "Playbook: Quick Support Backup",
-            "Verified profile sync + Chromium bookmarks + certificates + SHA-256 manifest",
-            "Playbook",
-            "backup snapshot profile",
-            ToolyAction::PlaybookQuickSupportBackup,
+            "Fix -> Windows",
+            "Storage cleanup, DISM + SFC, Windows Update, WMI, NTP",
+            "Fix",
+            "windows os dism sfc storage cleanup wu wmi clock",
+            ToolyAction::OpenFixTopic(FixTopic::Windows),
         ),
-        // OS Health
         cmd(
-            "DISM + SFC Smart System Repair",
-            "Run DISM RestoreHealth followed by SFC /scannow",
-            "OS Health",
+            "Fix -> Network",
+            "Stack reset, SMB sharing, adapters IPv4/DNS/MTU",
+            "Fix",
+            "network lan smb dns dhcp winsock adapter",
+            ToolyAction::OpenFixTopic(FixTopic::Network),
+        ),
+        cmd(
+            "Fix -> Printers",
+            "Server/Client/Both fixes, Spooler, PrintNightmare, port probe",
+            "Fix",
+            "printers spooler server client printnightmare",
+            ToolyAction::OpenFixTopic(FixTopic::Printers),
+        ),
+        cmd(
+            "Fix -> Office & Mail",
+            "Word, Excel, PowerPoint, M365 WAM, Outlook PST wizard",
+            "Fix",
+            "office word excel powerpoint outlook pst ost wam",
+            ToolyAction::OpenFixTopic(FixTopic::Office),
+        ),
+        cmd(
+            "Apps -> Bundle Wizard",
+            "Guided 3-step deployment with live versions",
+            "Apps",
+            "apps bundle install upgrade new pc",
+            ToolyAction::OpenAppsMode(AppsMode::BundleWizard),
+        ),
+        cmd(
+            "Apps -> Winget Catalog",
+            "Search, upgrade, or uninstall Winget packages",
+            "Apps",
+            "winget catalog search packages updates",
+            ToolyAction::OpenAppsMode(AppsMode::WingetCatalog),
+        ),
+        cmd(
+            "Apps -> Office C2R",
+            "Deploy Microsoft Office C2R with full edition picker or clean uninstall",
+            "Apps",
+            "office c2r odt 365 2024 2021 2019 visio project install uninstall",
+            ToolyAction::OpenAppsMode(AppsMode::OfficeC2r),
+        ),
+        cmd(
+            "Office Clean Uninstall (2-Stage)",
+            "Graceful ODT Remove All + RemoveMSI followed by deep residual cleanup",
+            "Office",
+            "office clean uninstall remove scrub odt msi appx",
+            ToolyAction::CleanUninstallOffice(OfficeCleanUninstallOptions::default()),
+        ),
+        cmd(
+            "Backup -> Profile Backup",
+            "Robocopy profile, bookmarks, certificates, SHA-256 manifest",
+            "Backup",
+            "backup profile bookmarks certificates sha256",
+            ToolyAction::OpenBackupMode(BackupMode::Backup),
+        ),
+        cmd(
+            "Backup -> Verified Restore",
+            "Validate SHA-256 manifest before restoring profile data",
+            "Backup",
+            "restore manifest verify profile",
+            ToolyAction::OpenBackupMode(BackupMode::Restore),
+        ),
+        cmd(
+            "Admin -> Accounts",
+            "Local SAM accounts, built-in -500 admin, password reset",
+            "Admin",
+            "accounts local users admin sid 500",
+            ToolyAction::OpenAdminSection(AdminSection::Accounts),
+        ),
+        cmd(
+            "Admin -> Domain",
+            "AD DC port probe, unlock user, join/disjoin with lockout defense",
+            "Admin",
+            "domain ad ldap kerberos join disjoin unlock",
+            ToolyAction::OpenAdminSection(AdminSection::Domain),
+        ),
+        cmd(
+            "Admin -> Defaults & Debloat",
+            "Chrome, Foxit, uBlock Origin Lite, verified debloat suites",
+            "Admin",
+            "defaults chrome foxit ublock debloat winutil",
+            ToolyAction::OpenAdminSection(AdminSection::Defaults),
+        ),
+        cmd(
+            "Activity Log",
+            "Open live activity log sheet",
+            "Sheet",
+            "log activity console history",
+            ToolyAction::OpenSheet(SheetKind::Activity),
+        ),
+        cmd(
+            "Undo / Registry Rollbacks",
+            "Replay UTF-16LE atomic registry backups",
+            "Sheet",
+            "undo rollback registry snapshot backup",
+            ToolyAction::OpenSheet(SheetKind::Rollbacks),
+        ),
+        cmd(
+            "Hardware & OS Specs",
+            "CPU, RAM, disk, motherboard, and OS metadata",
+            "Sheet",
+            "specs hardware cpu ram disk info",
+            ToolyAction::OpenSheet(SheetKind::Specs),
+        ),
+        // Direct Actions: Windows
+        cmd(
+            "DISM + SFC Repair",
+            "DISM RestoreHealth followed by SFC /scannow",
+            "Windows",
             "dism sfc corruption windows image repair",
             ToolyAction::RunDismSfcCombo {
                 wim_source: None,
@@ -50,44 +157,44 @@ pub fn build_command_index(data: &AppData, services: &AppServices) -> Vec<Comman
             },
         ),
         cmd(
-            "Reset Windows Update Components",
-            "Stop WU daemons, reset SoftwareDistribution & catroot2, register 35 DLLs",
-            "OS Health",
+            "Reset Windows Update",
+            "Reset SoftwareDistribution, catroot2, and 35 WU DLLs",
+            "Windows",
             "windows update wuauserv bits dll reset",
             ToolyAction::ResetWindowsUpdate,
         ),
         cmd(
             "Block Windows Updates",
-            "Disable automatic Windows Updates & WaaSMedicSvc with atomic backup",
-            "OS Health",
+            "Disable WU services & policies with atomic rollback",
+            "Windows",
             "block stop pause windows update",
             ToolyAction::BlockWindowsUpdates,
         ),
         cmd(
             "Unblock Windows Updates",
-            "Restore Windows Update policies and servicing daemons",
-            "OS Health",
+            "Restore Windows Update policies and services",
+            "Windows",
             "unblock enable resume windows update",
             ToolyAction::UnblockWindowsUpdates,
         ),
         cmd(
             "Repair WMI Repository",
-            "Verify, salvage, or reset corrupt WMI schema",
-            "OS Health",
+            "Verify, salvage, or reset WMI schema",
+            "Windows",
             "wmi winmgmt repository salvage",
             ToolyAction::RepairWmi,
         ),
         cmd(
-            "Sync System Clock (W32Time NTP)",
-            "Re-register W32Time and force sync against Windows/Cloudflare/NTP pool",
-            "OS Health",
+            "Sync NTP Clock",
+            "Re-register W32Time and sync NTP",
+            "Windows",
             "time clock ntp w32time sync",
             ToolyAction::SyncSystemTime,
         ),
         cmd(
-            "Run Unified Storage Cleanup",
-            "Clean WinSxS, WU Downloads, Delivery Optimization, dumps, and >24h Temp",
-            "OS Health",
+            "Unified Storage Cleanup",
+            "Clean WinSxS, WU, Delivery Opt, dumps, and old Temp",
+            "Windows",
             "disk cleanup storage winsxs temp space",
             ToolyAction::RunUnifiedCleanup {
                 temp_age_hours: data.temp_age_hours,
@@ -95,254 +202,302 @@ pub fn build_command_index(data: &AppData, services: &AppServices) -> Vec<Comman
                 save_manifest: true,
             },
         ),
-        // Network & Printers
+        // Direct Actions: Network & Printers
         cmd(
-            "Smart Network Stack Reset",
-            "DNS flush, DHCP renew, ARP clear, Winsock, TCP/IP, NLA, atomic proxy reset",
+            "Network Stack Reset",
+            "DNS, DHCP, ARP, Winsock, TCP/IP, NLA, atomic proxy reset",
             "Network",
             "network internet dns dhcp winsock tcpip proxy reset",
             ToolyAction::RemediateNetworkStack,
         ),
         cmd(
-            "Enable SMB File Sharing (0x80070035 / 0x80070043)",
-            "Enable firewall groups, SMB services, guest auth & NetBIOS with atomic backups",
+            "SMB File Sharing",
+            "Firewall, SMB services, guest auth & NetBIOS (0x80070035)",
             "Network",
             "smb share lan 0x80070035 0x80070043 netbios",
             ToolyAction::ConfigureSmbSharing,
         ),
         cmd(
-            "Purge Print Spooler Queue",
-            "Stop Spooler, delete stuck .spl/.shd/.tmp jobs, restart Spooler",
+            "Purge Print Spooler",
+            "Clear stuck .spl/.shd/.tmp jobs and restart Spooler",
             "Printers",
             "spooler print queue stuck purge",
             ToolyAction::PurgeSpoolerQueue,
         ),
         cmd(
-            "Harden Point & Print (Strict Admin Only)",
-            "Enforce CVE-2021-1678 PrintNightmare protection",
+            "Register Print Spooler DLLs",
+            "Re-register printui.dll, prntvpt.dll, prnprov.mof & RPCSS",
             "Printers",
-            "printnightmare cve 2021 1678 strict security harden",
+            "spooler dll printui prntvpt rpcss register",
+            ToolyAction::RegisterSpoolerComponents,
+        ),
+        cmd(
+            "Reset Orphaned NeXX Ports",
+            "Clean stale Ne00-Ne99 port bindings in registry",
+            "Printers",
+            "printer port nexx ne00 reset clean",
+            ToolyAction::ResetNePorts,
+        ),
+        cmd(
+            "Point & Print: Strict (CVE-2021-1678)",
+            "Enforce admin-only printer driver installation",
+            "Printers",
+            "printnightmare cve 2021 1678 strict harden",
             ToolyAction::ApplyPointAndPrint(PointAndPrintPreset::StrictAdminOnly),
         ),
         cmd(
-            "Relax Point & Print (Compatibility Mode)",
-            "Allow legacy shared printer connections",
+            "Point & Print: Compat",
+            "Relax driver install policy for legacy print servers",
             "Printers",
             "printnightmare compatibility driver install",
             ToolyAction::ApplyPointAndPrint(PointAndPrintPreset::Compatibility),
         ),
         cmd(
-            "Batch Remediate Printers (Client + Server)",
-            "Execute all 17 printer policy, ACL, DLL, port, and connection fixes",
+            "Printer Batch: Server + Client",
+            "Apply all Server, Client, and Both printer fixes",
             "Printers",
-            "printer batch all client server",
+            "printer batch all client server kit",
             ToolyAction::RemediatePrinterRole(PrinterRemediationRole::Both),
         ),
-        // Office & Outlook
+        // Direct Actions: Office & Outlook
         cmd(
             "Word Quick Repair",
-            "Reset Normal.dotm, isolate startup add-ins, reset registry, clean ~$ lock files",
+            "Reset Normal.dotm, startup add-ins, and lock files",
             "Office",
             "word docx template addin repair",
             ToolyAction::WordQuickRepair,
         ),
         cmd(
-            "Excel Quick Repair & GDI Leak Audit",
-            "Isolate XLSTART (keep personal.xls), reset UI/DDE/Resiliency, mitigate GDI leaks",
+            "Excel Quick Repair",
+            "Isolate XLSTART, reset DDE/UI, mitigate GDI leaks",
             "Office",
             "excel xlsx gdi xlstart dde repair",
             ToolyAction::ExcelQuickRepair,
         ),
         cmd(
             "PowerPoint Quick Repair",
-            "Purge slide cache, resiliency, disable hardware acceleration",
+            "Purge slide cache and disable HW acceleration",
             "Office",
             "powerpoint pptx cache hardware acceleration",
             ToolyAction::PowerPointQuickRepair,
         ),
         cmd(
-            "Reset Office WAM / OneAuth Identity",
-            "Resolve Microsoft 365 login loops & error 0x80090016",
+            "Reset M365 WAM Identity",
+            "Fix Microsoft 365 login loop / 0x80090016",
             "Office",
             "office login token 0x80090016 wam oneauth identity",
             ToolyAction::ResetOfficeIdentity,
         ),
         cmd(
-            "Expand Outlook PST/OST Limit to 100 GB",
-            "Set 102,400 MB MaxLargeFileSize across user and policy registry hives",
-            "Outlook",
+            "Expand Outlook Limit -> 100 GB",
+            "Set 102,400 MB PST/OST cap in registry",
+            "Office",
             "outlook pst ost 50gb 100gb limit size",
             ToolyAction::ExpandOutlook100Gb,
         ),
         cmd(
-            "Outlook Quick Mail & Cache Repair",
-            "Clear stuck Outbox, reset .srs/NavPane, clean RoamCache (keeps Autocomplete)",
-            "Outlook",
+            "Outlook Mail & Cache Repair",
+            "Clear Outbox, reset .srs/NavPane, clean RoamCache",
+            "Office",
             "outlook mail outbox srs roamcache autocomplete navpane",
             ToolyAction::QuickMailRepair { profile_name: None },
         ),
-        // Packages & Tuning
         cmd(
-            "Upgrade All Winget Applications",
-            "Run silent winget upgrade --all",
+            "New Default PST / Move Store",
+            "Open 3-step Outlook PST wizard (default D:\\Outlook Files)",
+            "Office",
+            "outlook pst new default relocate move folder",
+            ToolyAction::OpenFixDetail(
+                FixTopic::Office,
+                FixDetail::PstWizard {
+                    source_path: None,
+                    registry_path: None,
+                    display_name: "New Default PST".into(),
+                },
+            ),
+        ),
+        // Direct Actions: Apps & Admin
+        cmd(
+            "Refresh App Versions",
+            "Re-check installed and latest catalog versions",
+            "Apps",
+            "apps versions refresh check updates",
+            ToolyAction::RefreshCatalogVersions,
+        ),
+        cmd(
+            "Winget Upgrade All",
+            "Silent winget upgrade --all",
             "Apps",
             "winget upgrade update all apps packages",
             ToolyAction::WingetUpgradeAll,
         ),
         cmd(
             "Repair Winget Sources",
-            "Reset Winget source cache (`winget source reset --force`)",
+            "Reset Winget source cache",
             "Apps",
             "winget source reset repair",
             ToolyAction::WingetRepairSources,
         ),
         cmd(
-            "Enforce Chrome uBlock Origin Lite Policy",
-            "Configure ExtensionInstallForcelist across HKLM & HKCU",
-            "Tuning",
+            "Enforce uBlock Origin Lite",
+            "Apply Chrome ExtensionInstallForcelist policy",
+            "Admin",
             "chrome ublock adblock extension policy",
             ToolyAction::ConfigureUblockPolicy,
         ),
         cmd(
-            "Set Chrome as Default Browser",
-            "Register ChromeHTML associations and open Default Apps",
-            "Tuning",
+            "Set Chrome Default Browser",
+            "Register ChromeHTML association",
+            "Admin",
             "chrome browser default",
             ToolyAction::SetDefaultBrowserChrome,
         ),
         cmd(
-            "Set Foxit as Default PDF Viewer",
+            "Set Foxit Default PDF",
             "Register FoxitPDFReader.Document association",
-            "Tuning",
+            "Admin",
             "foxit pdf viewer default",
             ToolyAction::SetDefaultPdfFoxit,
         ),
-        // Identity
         cmd(
-            "Enable Built-in Administrator (SID -500)",
-            "Activate language-agnostic built-in local Administrator account",
-            "Identity",
+            "Enable Built-in Admin (-500)",
+            "Activate language-agnostic SID -500 Administrator",
+            "Admin",
             "administrator sid 500 enable local admin",
             ToolyAction::EnableBuiltInAdmin,
         ),
         cmd(
-            "Create New Local Account",
-            "Open New Account slide-over inspector",
-            "Identity",
+            "New Local Account",
+            "Create a local Windows account",
+            "Admin",
             "new user local account create",
-            ToolyAction::OpenInspector(InspectorTarget::NewLocalAccount),
+            ToolyAction::OpenAdminDetail(AdminDetail::NewLocalAccount),
         ),
         cmd(
-            "Open System -> Network",
-            "Jump to Network Stack & Adapters",
-            "Navigation",
-            "network adapters ip dns mtu",
-            ToolyAction::SwitchSystemSegment(SystemSegment::Network),
-        ),
-        cmd(
-            "Open System -> Printers",
-            "Jump to Spooler, Printers & Error Resolver",
-            "Navigation",
-            "printers spooler",
-            ToolyAction::SwitchSystemSegment(SystemSegment::Printers),
-        ),
-        cmd(
-            "Open Apps -> Office & Mail",
-            "Jump to Office Suite & Outlook MAPI Stores",
-            "Navigation",
-            "office outlook pst ost",
-            ToolyAction::SwitchAppsSegment(AppsSegment::OfficeMail),
-        ),
-        cmd(
-            "Open Identity -> Profile Backup",
-            "Jump to Profile Backup, Certificates & Manifest Restore",
-            "Navigation",
-            "backup restore profile robocopy certificates",
-            ToolyAction::SwitchIdentitySegment(IdentitySegment::ProfileBackup),
+            "Quick Support Backup",
+            "Profile + bookmarks + SHA-256 manifest snapshot",
+            "Backup",
+            "quick backup snapshot profile",
+            ToolyAction::PlaybookQuickSupportBackup,
         ),
     ];
 
-    // All 12 canonical printer error codes + human-readable symptoms
-    for entry in PRINTER_ERROR_CATALOG {
+    // All role-tagged printer fixes (Server / Client / Both)
+    for entry in all_printer_role_fixes() {
+        let role_cat = match entry.role {
+            PrinterRemediationRole::Server => "Printer [Server]",
+            PrinterRemediationRole::Client => "Printer [Client]",
+            PrinterRemediationRole::Both => "Printer [Both]",
+        };
         cmds.push(cmd(
-            &format!("Fix Printer Error {}", entry.code),
-            entry.symptom,
-            "Printer Error",
-            &format!("{} {} {}", entry.code, entry.symptom, entry.summary),
+            &format!("Fix {} - {}", entry.code, entry.symptom),
+            entry.summary,
+            role_cat,
+            &format!(
+                "printer {} {} {} {:?}",
+                entry.code, entry.symptom, entry.summary, entry.role
+            ),
             ToolyAction::RemediatePrinterCode(entry.code.to_string()),
         ));
     }
 
-    // All 10 enterprise bundle applications
+    // All 10 catalog applications with live version awareness
     for app in services.packages.get_catalog() {
+        let status = data.catalog_status_for(&app.app_id);
+        let state = status
+            .map(|s| s.state)
+            .unwrap_or(AppVersionState::NotInstalled);
+        let cur = status
+            .and_then(|s| s.installed_version.as_deref())
+            .unwrap_or("-");
+        let lat = status
+            .and_then(|s| s.latest_version.as_deref())
+            .unwrap_or("-");
+
+        let (title, action) = match state {
+            AppVersionState::UpdateAvailable => (
+                format!("Upgrade {}", app.display_name),
+                ToolyAction::UpgradeCatalogApp {
+                    app_id: app.app_id.clone(),
+                    create_shortcuts: data.create_shortcuts,
+                },
+            ),
+            AppVersionState::NotInstalled => (
+                format!("Install {}", app.display_name),
+                ToolyAction::InstallCatalogApp {
+                    app_id: app.app_id.clone(),
+                    create_shortcuts: data.create_shortcuts,
+                },
+            ),
+            AppVersionState::UpToDate => (
+                format!("{} (Installed)", app.display_name),
+                ToolyAction::OpenAppsMode(AppsMode::BundleWizard),
+            ),
+        };
         cmds.push(cmd(
-            &format!("Install {}", app.display_name),
-            &format!("Enterprise bundle ({:?})", app.install_mode),
-            "Install App",
+            &title,
+            &format!("v{cur} -> v{lat}"),
+            "App",
             &format!(
-                "install {} {} {}",
+                "app install upgrade {} {} {}",
                 app.app_id,
                 app.display_name,
                 app.winget_id.as_deref().unwrap_or("")
             ),
-            ToolyAction::InstallCatalogApp {
-                app_id: app.app_id.clone(),
-                create_shortcuts: data.create_shortcuts,
-            },
+            action,
         ));
     }
 
-    // Live discovered entities -> jump straight into their Slide-Over Inspector!
+    // Live discovered entities -> direct drill-down
     for a in &data.adapters {
         cmds.push(cmd(
-            &format!("Inspect Adapter: {}", a.name),
+            &format!("Adapter: {}", a.name),
             &format!(
                 "{} | {}",
                 a.status,
-                a.ip_addresses
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("No IP")
+                a.ip_addresses.first().map(String::as_str).unwrap_or("-")
             ),
             "Adapter",
             &format!("adapter nic {} {}", a.name, a.description),
-            ToolyAction::OpenInspector(InspectorTarget::Adapter(a.name.clone())),
+            ToolyAction::OpenFixDetail(FixTopic::Network, FixDetail::Adapter(a.name.clone())),
         ));
     }
     for p in &data.printers {
         cmds.push(cmd(
-            &format!("Inspect Printer: {}", p.name),
+            &format!("Printer: {}", p.name),
             &format!("{} ({})", p.port_name, p.status),
             "Printer",
             &format!("printer {} {}", p.name, p.driver_name),
-            ToolyAction::OpenInspector(InspectorTarget::Printer(p.name.clone())),
+            ToolyAction::OpenFixDetail(FixTopic::Printers, FixDetail::Printer(p.name.clone())),
         ));
     }
     for s in &data.mapi_stores {
         cmds.push(cmd(
-            &format!("Inspect Outlook Store: {}", s.display_name),
-            &format!(
-                "{} | {} | {}",
-                s.format_label(),
-                s.formatted_size(),
-                s.profile_name()
-            ),
-            "Outlook Store",
+            &format!("Outlook Store: {}", s.display_name),
+            &format!("{} | {}", s.format_label(), s.formatted_size()),
+            "Outlook",
             &format!("pst ost mail {} {}", s.display_name, s.file_path),
-            ToolyAction::OpenInspector(InspectorTarget::MapiStore(s.file_path.clone())),
+            ToolyAction::OpenFixDetail(
+                FixTopic::Office,
+                FixDetail::PstWizard {
+                    source_path: Some(s.file_path.clone()),
+                    registry_path: (!s.registry_path.is_empty()).then(|| s.registry_path.clone()),
+                    display_name: s.display_name.clone(),
+                },
+            ),
         ));
     }
     for u in &data.local_accounts {
         cmds.push(cmd(
-            &format!("Inspect Account: {}", u.username),
+            &format!("Account: {}", u.username),
             &format!(
                 "{} | {}",
-                if u.is_admin { "Admin" } else { "Standard" },
+                if u.is_admin { "Admin" } else { "User" },
                 if u.is_enabled { "Enabled" } else { "Disabled" }
             ),
             "Account",
             &format!("user account {} {}", u.username, u.sid),
-            ToolyAction::OpenInspector(InspectorTarget::LocalAccount(u.username.clone())),
+            ToolyAction::OpenAdminDetail(AdminDetail::LocalAccount(u.username.clone())),
         ));
     }
 

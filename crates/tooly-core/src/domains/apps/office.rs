@@ -1,5 +1,9 @@
 use crate::Result;
-use crate::models::{GdiAuditResult, OfficeAppRepairResult, OfficeScrubResult, OperationResult};
+use crate::domains::apps::office_c2r::run_deep_office_scrubber;
+use crate::models::{
+    GdiAuditResult, OfficeAppRepairResult, OfficeCleanUninstallOptions, OfficeScrubResult,
+    OperationResult,
+};
 use crate::safety::{AtomicRegistryService, ProcessLockGuard};
 use crate::traits::{
     ActivityLogger, FileSystemService, ProcessRunner, RegistryService, RegistryValue,
@@ -38,18 +42,8 @@ pub const OFFICE_PROCESS_NAMES: &[&str] = &[
     "OSPPSVC",
 ];
 
-const OFFICE_SERVICES: &[&str] = &["ClickToRunSvc", "OfficeSvc", "ose"];
 const STD_TIMEOUT: Duration = Duration::from_secs(60);
 const REPAIR_TIMEOUT: Duration = Duration::from_secs(1800);
-
-const FORBIDDEN_ROOTS: &[&str] = &[
-    "c:\\",
-    "c:\\windows",
-    "c:\\program files",
-    "c:\\program files (x86)",
-    "c:\\programdata",
-    "c:\\users",
-];
 
 pub struct OfficeService {
     runner: Arc<dyn ProcessRunner>,
@@ -565,144 +559,44 @@ impl OfficeService {
         }
     }
 
-    // ---- 6-Phase Clean Uninstaller & Scrubber ----
+    // ---- Upgraded Clean Uninstaller & Scrubber (shared with OfficeC2rService) ----
     pub async fn scrub_office_suite_cleanly(&self, ct: &CancellationToken) -> OfficeScrubResult {
         if let Some(l) = &self.logger {
             l.warn(
                 "OfficeService",
-                "Starting 6-phase Clean Office Suite Scrubber...",
+                "Starting Clean Office Suite Scrubber (delegating to unified deep scrubber)...",
             );
         }
 
-        // Phase 1: Terminate all 24 Office processes
-        let mut terminated = 0usize;
-        for &name in OFFICE_PROCESS_NAMES {
-            if self.runner.is_process_running(name) {
-                let _ = self.runner.stop_process(name, Duration::from_secs(5), true);
-                terminated += 1;
-            }
-        }
-        let _ = self
-            .lock_guard
-            .ensure_processes_closed(OFFICE_PROCESS_NAMES, Some(Duration::from_secs(3)), true, ct)
-            .await;
+        let opts = OfficeCleanUninstallOptions {
+            force_scrub_only: true,
+            remove_msi: false,
+            remove_store_appx: true,
+            clear_activation_licenses: true,
+            reset_identity_and_user_settings: true,
+        };
+        let deep = run_deep_office_scrubber(
+            &self.runner,
+            &self.fs,
+            &self.registry,
+            &self.atomic_registry,
+            &self.lock_guard,
+            None,
+            self.logger.as_ref(),
+            &opts,
+            ct,
+        )
+        .await;
 
-        // Phase 2: Disable & stop Office services
-        let mut services_stopped = 0usize;
-        for &svc in OFFICE_SERVICES {
-            let _ = self
-                .runner
-                .run_async(
-                    "sc.exe",
-                    &format!("config {svc} start= disabled"),
-                    None,
-                    STD_TIMEOUT,
-                    ct.clone(),
-                )
-                .await;
-            if let Ok(r) = self
-                .runner
-                .run_async(
-                    "net.exe",
-                    &format!("stop {svc} /y"),
-                    None,
-                    STD_TIMEOUT,
-                    ct.clone(),
-                )
-                .await
-                && (r.exit_code == 0 || r.exit_code == 2)
-            {
-                services_stopped += 1;
-            }
-        }
-
-        // Phase 3: Remove scheduled tasks
-        let tasks_removed = self
-            .runner
-            .run_async(
-                "schtasks.exe",
-                r#"/delete /tn "\Microsoft\Office" /f"#,
-                None,
-                STD_TIMEOUT,
-                ct.clone(),
-            )
-            .await
-            .map(|r| r.exit_code == 0)
-            .unwrap_or(false);
-
-        // Phase 4: Atomic-backed Office registry tree removal
-        let mut backup_paths = Vec::new();
-        let mut reg_ok = true;
-        for key in [
-            r"HKLM\SOFTWARE\Microsoft\Office",
-            r"HKCU\Software\Microsoft\Office",
-            r"HKLM\SOFTWARE\Microsoft\AppVISV",
-        ] {
-            if self.registry.key_exists(key) {
-                let res = self.atomic_registry.execute_atomic_mutation(
-                    key,
-                    "Office Scrubber Registry Cleanup",
-                    |reg| {
-                        reg.delete_key(key, true)?;
-                        Ok(true)
-                    },
-                );
-                if let Some(bp) = res.backup_path {
-                    backup_paths.push(bp);
-                }
-                reg_ok = reg_ok && res.success;
-            }
-        }
-
-        // Phase 5: License token cleanup
-        let mut files_deleted = 0usize;
-        let tokens = format!(
-            "{}\\Microsoft\\OfficeSoftwareProtectionPlatform\\tokens.dat",
-            self.program_data()
-        );
-        if self.fs.file_exists(&tokens) && self.fs.delete_file(&tokens).is_ok() {
-            files_deleted += 1;
-        }
-
-        // Phase 6: Guarded Office residual filesystem roots
-        let guarded_dirs = [
-            format!("{}\\Microsoft\\ClickToRun", self.program_data()),
-            format!("{}\\Microsoft\\Office", self.local_app_data()),
-            format!("{}\\Microsoft Office\\root", self.program_files()),
-        ];
-        for dir in &guarded_dirs {
-            if is_safe_subpath(dir)
-                && self.fs.dir_exists(dir)
-                && self.fs.delete_dir(dir, true).is_ok()
-            {
-                files_deleted += 1;
-            }
-        }
-
-        let msg = format!(
-            "6-phase Office Scrubber finished (procs={terminated}, svcs={services_stopped}, reg={reg_ok}, artifacts={files_deleted})."
-        );
         OfficeScrubResult {
-            processes_terminated: terminated,
-            services_stopped,
-            tasks_removed,
-            registry_cleaned: reg_ok,
-            files_deleted,
-            backup_paths,
-            success: reg_ok,
-            message: msg,
+            processes_terminated: deep.processes_terminated,
+            services_stopped: deep.services_cleaned,
+            tasks_removed: deep.tasks_removed > 0,
+            registry_cleaned: deep.registry_cleaned,
+            files_deleted: deep.files_deleted,
+            backup_paths: deep.backup_paths,
+            success: deep.success,
+            message: deep.message,
         }
     }
-}
-
-fn is_safe_subpath(path: &str) -> bool {
-    let norm = path
-        .trim()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    if norm.len() < 12 {
-        return false;
-    }
-    !FORBIDDEN_ROOTS.contains(&norm.as_str())
 }
