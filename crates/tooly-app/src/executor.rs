@@ -23,7 +23,6 @@ use tooly_core::models::{
     NetworkAdapterInfo, OfficeC2rInventory, PointAndPrintPolicyAuditResult, PointAndPrintPreset,
     PrinterInfo, PrinterPortDiagnosticResult, SpoolerServiceStatus, StorageCleanupEstimate,
     UserProfileMap, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
-    WorkspaceDomain,
 };
 use tooly_core::utilities::formatters::format_bytes;
 use zeroize::Zeroizing;
@@ -673,17 +672,6 @@ pub fn execute_confirmed_action(
         }
         ToolyAction::OpenSheet(kind) => {
             view.data.sheet = kind;
-            cx.notify();
-            return;
-        }
-        ToolyAction::SwitchWorkspace(ws) => {
-            view.data.active_tab = match ws {
-                WorkspaceDomain::Overview => GuidedTab::Care,
-                WorkspaceDomain::System => GuidedTab::Fix,
-                WorkspaceDomain::Apps => GuidedTab::Apps,
-                WorkspaceDomain::Identity => GuidedTab::Admin,
-            };
-            view.data.sheet = SheetKind::None;
             cx.notify();
             return;
         }
@@ -1450,15 +1438,6 @@ fn run_action_on_tokio(
             ToolyAction::ResetNePorts => {
                 let (removed, _) = svc.printers.reset_ne_port_bindings();
                 ActionOutcome::done(true, format!("Removed {removed} orphaned NeXX port(s)."))
-            }
-            ToolyAction::RefreshUncPrinters => {
-                let r = svc
-                    .printers
-                    .reset_printer_connections(true, None, &ct)
-                    .await;
-                let mut out = ActionOutcome::done(r.success, r.message);
-                out.printers = Some(svc.printers.get_printers());
-                out
             }
             ToolyAction::ApplyPointAndPrint(preset) => {
                 let (ok, _) = svc.printers.apply_point_and_print_preset(preset, &ct).await;
@@ -2403,7 +2382,6 @@ fn action_display_name(action: &ToolyAction) -> String {
         ToolyAction::PurgeSpoolerQueue => "Purge Spooler".into(),
         ToolyAction::RegisterSpoolerComponents => "Register Print DLLs".into(),
         ToolyAction::ResetNePorts => "Reset NeXX Ports".into(),
-        ToolyAction::RefreshUncPrinters => "Refresh UNC Printers".into(),
         ToolyAction::ApplyPointAndPrint(p) => format!("Point & Print ({p:?})"),
         ToolyAction::RemediatePrinterCode(c) => format!("Printer Fix ({c})"),
         ToolyAction::RemediatePrinterRole(r) => format!("Printer Batch ({r:?})"),

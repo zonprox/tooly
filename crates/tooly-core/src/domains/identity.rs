@@ -1,7 +1,7 @@
 use crate::models::{
     BackupManifestData, BackupManifestItem, BackupValidationResult, BookmarkExportResult,
     CertExportFormat, CertStoreLocation, CertificateBackupResult, DomainReachabilityResult,
-    DomainUserInfo, LocalAccountItem, ProfileRestoreResult, RobocopySyncResult, UserProfileMap,
+    LocalAccountItem, ProfileRestoreResult, RobocopySyncResult, UserProfileMap,
 };
 use crate::safety::{AtomicRegistryService, ProcessLockGuard, ResourceGuard};
 use crate::traits::{
@@ -196,36 +196,6 @@ impl IdentityService {
             .run_async(
                 "net.exe",
                 &format!("user {q} /active:yes"),
-                None,
-                STD_TIMEOUT,
-                ct.clone(),
-            )
-            .await?;
-        Ok(res.exit_code == 0)
-    }
-
-    pub async fn reset_built_in_admin_password(
-        &self,
-        new_password: &Zeroizing<String>,
-        ct: &CancellationToken,
-    ) -> Result<bool> {
-        if new_password.trim().is_empty() {
-            return Err(ToolyError::Validation(
-                "New administrator password cannot be empty.".into(),
-            ));
-        }
-        let admin_name = self
-            .get_built_in_administrator(ct)
-            .await
-            .map(|a| a.username)
-            .unwrap_or_else(|| "Administrator".to_string());
-        let q_user = quote_windows_arg(&admin_name)?;
-        let q_pass = quote_windows_arg(new_password.as_str())?;
-        let res = self
-            .runner
-            .run_async(
-                "net.exe",
-                &format!("user {q_user} {q_pass}"),
                 None,
                 STD_TIMEOUT,
                 ct.clone(),
@@ -483,42 +453,6 @@ impl IdentityService {
             is_reachable: reachable,
             diagnostics_summary: summary,
         })
-    }
-
-    pub async fn get_domain_user(
-        &self,
-        domain: &str,
-        username: &str,
-        ct: &CancellationToken,
-    ) -> Result<Option<DomainUserInfo>> {
-        if username.trim().is_empty() {
-            return Err(ToolyError::Validation("Username cannot be empty.".into()));
-        }
-        let q = quote_windows_arg(username.trim())?;
-        let res = self
-            .runner
-            .run_async(
-                "net.exe",
-                &format!("user {q} /domain"),
-                None,
-                STD_TIMEOUT,
-                ct.clone(),
-            )
-            .await?;
-        if res.exit_code != 0 {
-            return Ok(None);
-        }
-        let low = res.stdout.to_ascii_lowercase();
-        let locked = low.contains("account active") && low.contains("locked");
-        let disabled = low.contains("account active               no");
-        let upn = format!("{}@{}", username.trim(), domain.trim());
-        Ok(Some(DomainUserInfo {
-            sam_account_name: username.trim().to_string(),
-            user_principal_name: upn.clone(),
-            email_address: upn,
-            is_enabled: !disabled,
-            is_locked_out: locked,
-        }))
     }
 
     pub async fn unlock_domain_user(

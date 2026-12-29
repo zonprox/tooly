@@ -39,20 +39,6 @@ impl ResourceGuard {
         }
     }
 
-    pub fn check_disk_space(
-        &self,
-        destination_path: &str,
-        required_bytes: u64,
-        safety_multiplier: f64,
-    ) -> Result<bool> {
-        if required_bytes == 0 {
-            return Ok(true);
-        }
-        let threshold = Self::calculate_required_headroom(required_bytes, safety_multiplier);
-        let available = self.fs.available_free_space(destination_path)?;
-        Ok(available >= threshold)
-    }
-
     pub fn validate_disk_space(
         &self,
         destination_path: &str,
@@ -89,20 +75,6 @@ impl ResourceGuard {
         }
         let actual = self.compute_sha256(file_path, ct).await?;
         Ok(actual.eq_ignore_ascii_case(expected_hash.trim()))
-    }
-
-    pub async fn verify_files_match(
-        &self,
-        source_path: &str,
-        destination_path: &str,
-        ct: &CancellationToken,
-    ) -> Result<bool> {
-        if !self.fs.file_exists(source_path) || !self.fs.file_exists(destination_path) {
-            return Ok(false);
-        }
-        let src_hash = self.compute_sha256(source_path, ct).await?;
-        let dst_hash = self.compute_sha256(destination_path, ct).await?;
-        Ok(src_hash.eq_ignore_ascii_case(&dst_hash))
     }
 
     pub async fn generate_cleanup_manifest(
@@ -171,11 +143,6 @@ impl ResourceGuard {
         }
         let json = serde_json::to_string_pretty(manifest)?;
         self.fs.write_string(output_path, &json)
-    }
-
-    pub fn load_manifest(&self, manifest_path: &str) -> Result<CleanupManifest> {
-        let json = self.fs.read_to_string(manifest_path)?;
-        Ok(serde_json::from_str(&json)?)
     }
 
     pub async fn validate_manifest(

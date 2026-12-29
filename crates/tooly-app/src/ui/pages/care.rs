@@ -587,8 +587,7 @@ fn finding_visual(f: &DiagnosticFinding, cx: &gpui_kit::App) -> (Lucide, gpui_ki
         FindingSeverity::Info => color_primary(cx),
     };
     let icon = match f.recommended_action {
-        Some(RecommendedAction::PurgeSpoolerQueue)
-        | Some(RecommendedAction::CleanStalePrinters) => Lucide::Printer,
+        Some(RecommendedAction::PurgeSpoolerQueue) => Lucide::Printer,
         Some(RecommendedAction::HardenPointAndPrint) => Lucide::ShieldAlert,
         Some(RecommendedAction::ExpandOutlook100Gb) => Lucide::Mail,
         Some(RecommendedAction::AuditExcelGdi) => Lucide::FileSpreadsheet,
@@ -668,7 +667,6 @@ pub fn map_recommended_action(ra: RecommendedAction, temp_age_hours: i64) -> Too
         RecommendedAction::HardenPointAndPrint => ToolyAction::ApplyPointAndPrint(
             tooly_core::models::PointAndPrintPreset::StrictAdminOnly,
         ),
-        RecommendedAction::CleanStalePrinters => ToolyAction::RefreshUncPrinters,
         RecommendedAction::ExpandOutlook100Gb => ToolyAction::ExpandOutlook100Gb,
         RecommendedAction::AuditExcelGdi => ToolyAction::AuditExcelGdi,
         RecommendedAction::UpgradeAllWinget => ToolyAction::WingetUpgradeAll,
@@ -679,6 +677,5 @@ pub fn map_recommended_action(ra: RecommendedAction, temp_age_hours: i64) -> Too
             save_manifest: true,
         },
         RecommendedAction::EnableBuiltInAdmin => ToolyAction::EnableBuiltInAdmin,
-        RecommendedAction::OpenWorkspace(ws) => ToolyAction::SwitchWorkspace(ws),
     }
 }

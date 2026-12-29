@@ -9,7 +9,6 @@ use tooly_core::models::{
     PointAndPrintPolicyAuditResult, PointAndPrintPreset, PrinterInfo, PrinterPortDiagnosticResult,
     PrinterRemediationRole, SpoolerServiceStatus, StorageCleanupEstimate, TelemetrySnapshot,
     UserProfileMap, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
-    WorkspaceDomain,
 };
 
 pub const MAX_LOG_ENTRIES: usize = 5000;
@@ -185,7 +184,6 @@ pub enum ToolyAction {
     OpenAdminSection(AdminSection),
     OpenAdminDetail(AdminDetail),
     OpenSheet(SheetKind),
-    SwitchWorkspace(WorkspaceDomain),
     RefreshAllTriage,
 
     // Care Playbooks & Batch
@@ -255,7 +253,6 @@ pub enum ToolyAction {
     PurgeSpoolerQueue,
     RegisterSpoolerComponents,
     ResetNePorts,
-    RefreshUncPrinters,
     ApplyPointAndPrint(PointAndPrintPreset),
     RemediatePrinterCode(String),
     RemediatePrinterRole(PrinterRemediationRole),

@@ -7239,7 +7239,6 @@ dependencies = [
  "chrono",
  "hex",
  "parking_lot 0.13.0",
- "serde_json",
  "sha2",
  "tempfile",
  "tokio",

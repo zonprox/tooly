@@ -306,19 +306,6 @@ impl TuningService {
         .await
     }
 
-    pub async fn launch_browser_debloat(
-        &self,
-        custom_url: Option<&str>,
-        ct: &CancellationToken,
-    ) -> Result<DebloatExecutionResult> {
-        self.execute_debloat_script(
-            "BrowserDebloat",
-            custom_url.unwrap_or(DEFAULT_BROWSER_DEBLOAT_URL),
-            ct,
-        )
-        .await
-    }
-
     pub async fn execute_debloat_script(
         &self,
         tool_name: &str,

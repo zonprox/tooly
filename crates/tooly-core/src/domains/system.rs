@@ -119,48 +119,6 @@ impl SystemHealthService {
         }
     }
 
-    pub async fn run_dism_check_health(&self, ct: &CancellationToken) -> Result<DismScanResult> {
-        self.log_info("Running DISM /CheckHealth...");
-        let res = self
-            .runner
-            .run_async(
-                "dism.exe",
-                "/Online /Cleanup-Image /CheckHealth",
-                None,
-                LONG_CMD_TIMEOUT,
-                ct.clone(),
-            )
-            .await?;
-        Ok(DismScanResult {
-            success: res.exit_code == 0,
-            exit_code: res.exit_code,
-            needs_reboot: false,
-            output: res.stdout,
-            error_output: res.stderr,
-        })
-    }
-
-    pub async fn run_dism_scan_health(&self, ct: &CancellationToken) -> Result<DismScanResult> {
-        self.log_info("Running DISM /ScanHealth...");
-        let res = self
-            .runner
-            .run_async(
-                "dism.exe",
-                "/Online /Cleanup-Image /ScanHealth",
-                None,
-                LONG_CMD_TIMEOUT,
-                ct.clone(),
-            )
-            .await?;
-        Ok(DismScanResult {
-            success: res.exit_code == 0,
-            exit_code: res.exit_code,
-            needs_reboot: false,
-            output: res.stdout,
-            error_output: res.stderr,
-        })
-    }
-
     pub async fn run_dism_restore_health(
         &self,
         source: Option<&str>,

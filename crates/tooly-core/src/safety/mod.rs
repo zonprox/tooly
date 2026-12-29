@@ -6,7 +6,6 @@ pub mod resource_guard;
 pub use atomic_registry::AtomicRegistryService;
 pub use elevation_guard::{ELEVATED_RELAUNCH_FLAG, ElevationGuard, StartupElevationDecision};
 pub use process_lock_guard::{
-    DEFAULT_GRACEFUL_TIMEOUT, OFFICE_CORE_PROCESSES, ProcessLockGuard, ProcessRestartGuard,
-    SPOOLER_PROCESSES,
+    DEFAULT_GRACEFUL_TIMEOUT, ProcessLockGuard, ProcessRestartGuard, SPOOLER_PROCESSES,
 };
 pub use resource_guard::{DEFAULT_HEADROOM_MULTIPLIER, ResourceGuard};

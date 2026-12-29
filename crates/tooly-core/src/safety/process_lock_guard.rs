@@ -21,7 +21,6 @@ const NON_RESTARTABLE_DAEMONS: &[&str] = &[
     "SDXHELPERBGT",
 ];
 
-pub const OFFICE_CORE_PROCESSES: &[&str] = &["OUTLOOK", "WINWORD", "EXCEL", "POWERPNT"];
 pub const SPOOLER_PROCESSES: &[&str] = &["spoolsv"];
 
 /// 4-phase process lock guard with RAII auto-restart for closed interactive applications.
@@ -46,11 +45,6 @@ impl<'a> ProcessRestartGuard<'a> {
 
     pub fn disarm(&mut self) {
         self.disarmed = true;
-    }
-
-    pub fn restart_now(mut self) -> Vec<String> {
-        self.disarmed = true;
-        self.guard.restart_process_list(&self.closed_apps)
     }
 }
 
@@ -216,11 +210,6 @@ impl ProcessLockGuard {
                 disarmed: false,
             },
         )
-    }
-
-    pub fn restart_closed_processes(&self) -> Vec<String> {
-        let to_restart = std::mem::take(&mut *self.last_closed.lock());
-        self.restart_process_list(&to_restart)
     }
 
     fn restart_process_list(&self, process_names: &[String]) -> Vec<String> {

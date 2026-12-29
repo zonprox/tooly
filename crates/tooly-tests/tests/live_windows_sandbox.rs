@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
+use tooly_core::models::LogLevel;
 use tooly_core::safety::{AtomicRegistryService, ResourceGuard};
 use tooly_core::traits::{
-    ElevationService, FileSystemService, HostIdentityProvider, NetworkService, ProcessRunner,
-    RegistryService, RegistryValue, SystemTelemetryService, WmiService,
+    ActivityLogger, ElevationService, FileSystemService, HostIdentityProvider, NetworkService,
+    ProcessRunner, RegistryService, RegistryValue, SystemTelemetryService, WmiService,
 };
 use tooly_win::{
     FileActivityLogger, WinElevationService, WinFileSystemService, WinHostIdentityProvider,
@@ -69,7 +70,7 @@ async fn live_windows_filesystem_sha256_shortcut_and_logger() {
     let fs = Arc::new(WinFileSystemService::new());
     let tmp = TempDir::new().unwrap();
     let logger = FileActivityLogger::new(Some(tmp.path()));
-    tooly_core::traits::ActivityLoggerExt::info_msg(&logger, "LiveTest", "Hello live Windows");
+    logger.log(LogLevel::Info, "LiveTest", "Hello live Windows");
 
     let log_file = logger.current_log_file_path();
     assert!(log_file.exists());

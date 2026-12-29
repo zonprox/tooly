@@ -18,13 +18,37 @@ flamegraph.svg
 *.zip
 *.7z
 *.tar.gz
+*.cab
 SHA256SUMS.txt
 RELEASE_BODY.md
+
+# Temporary test outputs, coverage reports, snapshots, and scratch directories
+**/TestResults/
+**/test-results/
+/coverage/
+**/tmp/
+**/temp/
+**/scratch/
+tarpaulin-report.*
+junit*.xml
+proptest-regressions/
+*.snap.new
+*.pending-snap
+*.out
+*.err
+*.temp
+*.old
+*.lnk
+*.pst
+*.ost
+tooly_manifest_verify_*.xml
+tooly_odt_*/
+Tooly_LiveTest_*/
+MANIFEST_*.json
 
 # Runtime logs, registry snapshots, backups, and diagnostics
 **/Logs/
 **/Backups/
-/TestResults/
 *.log
 *.tmp
 *.bak

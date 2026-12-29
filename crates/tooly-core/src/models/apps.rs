@@ -1,14 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OfficeAppType {
-    Common,
-    Word,
-    Excel,
-    PowerPoint,
-    Outlook,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OfficeAppRepairResult {
     pub app_name: String,
@@ -392,14 +383,6 @@ pub enum OfficeProductFamily {
 }
 
 impl OfficeProductFamily {
-    pub const SUITE_FAMILIES: &'static [Self] = &[
-        Self::Microsoft365,
-        Self::Office2024,
-        Self::Office2021,
-        Self::Office2019,
-        Self::Office2016,
-    ];
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Microsoft365 => "M365",

@@ -47,7 +47,6 @@ gpui_kit::assets::icon_assets!(
         FolderSymlink,
         UserPlus,
         UserCheck,
-        Lock,
         LockOpen,
     ]
 );

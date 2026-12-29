@@ -245,23 +245,6 @@ impl OutlookService {
         );
     }
 
-    pub async fn repair_global_mail_settings(&self, ct: &CancellationToken) -> OperationResult {
-        let (_, _restart) = self
-            .lock_guard
-            .acquire_restart_guard(OUTLOOK_PROCS, Some(Duration::from_secs(3)), true, ct)
-            .await;
-        let mail_key = r"HKCU\Software\Microsoft\Office\16.0\Outlook\Options\Mail";
-        self.atomic_registry.execute_atomic_mutation(
-            mail_key,
-            "Enable Send Mail Immediately",
-            |reg| {
-                reg.create_key(mail_key)?;
-                reg.set_value(mail_key, "Send Mail Immediately", &RegistryValue::DWord(1))?;
-                Ok(true)
-            },
-        )
-    }
-
     pub async fn quick_mail_and_cache_repair(
         &self,
         profile_name: Option<&str>,
@@ -746,45 +729,6 @@ impl OutlookService {
         }
         Ok(OperationResult::ok(format!(
             "Backup verified and saved to '{dest}' (SHA-256: {post})."
-        )))
-    }
-
-    pub async fn restore_data_file(
-        &self,
-        backup_file_path: &str,
-        target_file_path: &str,
-        expected_sha256: &str,
-        ct: &CancellationToken,
-    ) -> Result<OperationResult> {
-        if !self.fs.file_exists(backup_file_path) {
-            return Err(ToolyError::NotFound(backup_file_path.to_string()));
-        }
-        let (_, _restart) = self
-            .lock_guard
-            .acquire_restart_guard(OUTLOOK_PROCS, Some(Duration::from_secs(3)), true, ct)
-            .await;
-
-        let matches = self
-            .resource_guard
-            .verify_file_hash(backup_file_path, expected_sha256, ct)
-            .await?;
-        if !matches {
-            return Ok(OperationResult::fail(
-                "Restore aborted: backup file failed SHA-256 integrity check.",
-            ));
-        }
-
-        if let Some(parent) = Path::new(target_file_path)
-            .parent()
-            .and_then(|p| p.to_str())
-            && !parent.is_empty()
-        {
-            self.fs.create_dir_all(parent)?;
-        }
-        self.fs
-            .copy_file(backup_file_path, target_file_path, true)?;
-        Ok(OperationResult::ok(format!(
-            "Restored verified store to '{target_file_path}'."
         )))
     }
 

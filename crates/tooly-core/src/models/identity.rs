@@ -25,15 +25,6 @@ pub struct DomainReachabilityResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DomainUserInfo {
-    pub sam_account_name: String,
-    pub user_principal_name: String,
-    pub email_address: String,
-    pub is_enabled: bool,
-    pub is_locked_out: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfileMap {
     pub username: String,
     pub profile_path: String,

@@ -146,7 +146,6 @@ pub struct RollbackRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorkspaceDomain {
-    Overview,
     System,
     Apps,
     Identity,
@@ -163,14 +162,12 @@ pub enum FindingSeverity {
 pub enum RecommendedAction {
     PurgeSpoolerQueue,
     HardenPointAndPrint,
-    CleanStalePrinters,
     ExpandOutlook100Gb,
     AuditExcelGdi,
     UpgradeAllWinget,
     RepairWinget,
     RunUnifiedCleanup,
     EnableBuiltInAdmin,
-    OpenWorkspace(WorkspaceDomain),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
