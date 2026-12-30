@@ -94,7 +94,7 @@ fn zero_legacy_csharp_or_itoolkit_residue_in_codebase() {
     assert!(!root.join("IToolkit.sln").exists());
     assert!(
         !root.join("installer").join("tooly.iss").exists(),
-        "Legacy Inno Setup installer must stay removed in favor of portable auto-update"
+        "Legacy Inno Setup installer must stay removed in favor of built-in auto-update"
     );
 }
 

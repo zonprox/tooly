@@ -1,4 +1,4 @@
-//! Unit & E2E tests for Tooly's clean-room portable self-updater (`SelfUpdateService`).
+//! Unit & E2E tests for Tooly's clean-room self-updater (`SelfUpdateService`).
 
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -170,8 +170,8 @@ async fn check_for_updates_selects_standalone_exe_ignores_setup_and_handles_up_t
                 "size": 9000000
             },
             {
-                "name": "tooly-v0.3.0-x86_64-portable.zip",
-                "browser_download_url": "https://github.com/zonprox/tooly/releases/download/v0.3.0/tooly-v0.3.0-x86_64-portable.zip",
+                "name": "tooly-v0.3.0-x86_64.zip",
+                "browser_download_url": "https://github.com/zonprox/tooly/releases/download/v0.3.0/tooly-v0.3.0-x86_64.zip",
                 "size": 8500000
             },
             {
@@ -198,6 +198,32 @@ async fn check_for_updates_selects_standalone_exe_ignores_setup_and_handles_up_t
     assert_eq!(rel.asset_name, "tooly-v0.3.0-x86_64.exe");
     assert_eq!(rel.asset_kind, ReleaseAssetKind::StandaloneExe);
     assert!(rel.checksums_url.is_some());
+
+    // ZIP fallback selects tooly-v0.3.0-x86_64.zip when standalone exe is absent
+    let zip_only_json = r#"{
+        "tag_name": "v0.3.0",
+        "html_url": "https://github.com/zonprox/tooly/releases/tag/v0.3.0",
+        "assets": [
+            {
+                "name": "tooly-v0.3.0-x86_64.zip",
+                "browser_download_url": "https://github.com/zonprox/tooly/releases/download/v0.3.0/tooly-v0.3.0-x86_64.zip",
+                "size": 8500000
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/zonprox/tooly/releases/download/v0.3.0/SHA256SUMS.txt",
+                "size": 128
+            }
+        ]
+    }"#;
+    net.set_download_payload(
+        TOOLY_LATEST_RELEASE_API_URL,
+        zip_only_json.as_bytes().to_vec(),
+    );
+    let zip_check = svc.check_for_updates(&ct).await.unwrap();
+    let zip_rel = zip_check.release.expect("zip release");
+    assert_eq!(zip_rel.asset_name, "tooly-v0.3.0-x86_64.zip");
+    assert_eq!(zip_rel.asset_kind, ReleaseAssetKind::ZipArchive);
 
     // Prerelease is ignored cleanly
     let pre_json = release_json.replace("\"prerelease\": false", "\"prerelease\": true");

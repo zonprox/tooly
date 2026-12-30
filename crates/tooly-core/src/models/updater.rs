@@ -37,11 +37,11 @@ impl UpdateSettings {
     }
 }
 
-/// Supported release asset layouts published by Tooly's portable release workflow.
+/// Supported release asset layouts published by Tooly's release workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReleaseAssetKind {
     StandaloneExe,
-    PortableZip,
+    ZipArchive,
 }
 
 /// Verified metadata for a GitHub Release candidate.

@@ -63,7 +63,7 @@ impl Drop for StagingDirGuard {
     }
 }
 
-/// Clean-room portable self-updater for Tooly.
+/// Clean-room self-updater for Tooly.
 ///
 /// Queries GitHub Releases, enforces trusted HTTPS GitHub hosts, validates `1.2x` disk headroom,
 /// verifies SHA-256 against `SHA256SUMS.txt` (or GitHub asset digest), validates PE header bytes,
@@ -264,7 +264,7 @@ impl SelfUpdateService {
             None => {
                 if update_available {
                     return Err(ToolyError::NotFound(format!(
-                        "Release v{normalized_ver} has no compatible Windows x86_64 portable asset."
+                        "Release v{normalized_ver} has no compatible Windows x86_64 release asset."
                     )));
                 }
                 None
@@ -401,10 +401,10 @@ impl SelfUpdateService {
             )));
         }
 
-        // 5. Locate final executable payload (standalone exe or extracted from portable zip)
+        // 5. Locate final executable payload (standalone exe or extracted from zip archive)
         let (candidate_exe, candidate_sha) = match release.asset_kind {
             ReleaseAssetKind::StandaloneExe => (downloaded_path, actual_asset_sha),
-            ReleaseAssetKind::PortableZip => {
+            ReleaseAssetKind::ZipArchive => {
                 let extract_dir = format!("{staging_dir}\\extracted");
                 self.fs.extract_zip(&downloaded_path, &extract_dir, true)?;
                 let extracted_exe = self
@@ -419,7 +419,7 @@ impl SelfUpdateService {
                     })
                     .ok_or_else(|| {
                         ToolyError::NotFound(
-                            "Portable update archive did not contain 'tooly.exe'.".into(),
+                            "Update ZIP archive did not contain 'tooly.exe'.".into(),
                         )
                     })?;
                 let exe_sha = self
@@ -597,9 +597,10 @@ fn select_release_asset(assets: &[GitHubAssetDto]) -> Option<(&GitHubAssetDto, R
         .iter()
         .find(|a| {
             let low = a.name.to_ascii_lowercase();
-            low.starts_with("tooly") && low.ends_with("-x86_64-portable.zip")
+            low.starts_with("tooly")
+                && (low.ends_with("-x86_64.zip") || low.ends_with("-x86_64-portable.zip"))
         })
-        .map(|zip| (zip, ReleaseAssetKind::PortableZip))
+        .map(|zip| (zip, ReleaseAssetKind::ZipArchive))
 }
 
 /// Validates that an update URL uses HTTPS and points exclusively to trusted GitHub hosts.

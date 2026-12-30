@@ -83,7 +83,7 @@ jobs:
           cargo test -p tooly-tests --test live_windows_sandbox --locked -- --ignored --test-threads=1
 
   build-and-release:
-    name: Build Portable Release & Publish
+    name: Build Release & Publish
     needs: verify
     runs-on: windows-latest
     timeout-minutes: 60
@@ -105,7 +105,7 @@ jobs:
         with:
           shared-key: windows-release
 
-      - name: Build manifest-stamped binary, portable ZIP & SHA256SUMS
+      - name: Build manifest-stamped binary, ZIP archive & SHA256SUMS
         shell: pwsh
         run: |
           .\scripts\package-and-upload.ps1 `
@@ -128,7 +128,7 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64-portable.zip
+            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64.zip
             dist/tooly-v${{ needs.verify.outputs.version }}-x86_64.exe
 
       - name: Build Release Notes appendix with SHA-256 checksums
@@ -142,8 +142,8 @@ jobs:
           $lines = @(
             "## Downloads (Windows 10/11 x64)",
             "",
-            "- **Standalone Executable (Recommended)**: ${bt}tooly-v$ver-x86_64.exe${bt} - Single-file portable binary with built-in SHA-256 verified auto-update (manifest stamped with ${bt}requireAdministrator${bt}, ${bt}PerMonitorV2${bt}, ${bt}longPathAware${bt}).",
-            "- **Portable Archive**: ${bt}tooly-v$ver-x86_64-portable.zip${bt} - Self-contained 4-entry portable archive (${bt}tooly.exe${bt}, ${bt}README.md${bt}, ${bt}Logs/${bt}, ${bt}Logs/placeholder.log${bt}).",
+            "- **Executable (Recommended)**: ${bt}tooly-v$ver-x86_64.exe${bt} - Single-file x64 binary with built-in SHA-256 verified auto-update (manifest stamped with ${bt}requireAdministrator${bt}, ${bt}PerMonitorV2${bt}, ${bt}longPathAware${bt}).",
+            "- **ZIP Archive**: ${bt}tooly-v$ver-x86_64.zip${bt} - 4-entry archive (${bt}tooly.exe${bt}, ${bt}README.md${bt}, ${bt}Logs/${bt}, ${bt}Logs/placeholder.log${bt}).",
             "",
             "## Verification (SHA-256)",
             "",
@@ -166,6 +166,6 @@ jobs:
           generate_release_notes: true
           body_path: dist/RELEASE_BODY.md
           files: |
-            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64-portable.zip
+            dist/tooly-v${{ needs.verify.outputs.version }}-x86_64.zip
             dist/tooly-v${{ needs.verify.outputs.version }}-x86_64.exe
             dist/SHA256SUMS.txt

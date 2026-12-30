@@ -1847,14 +1847,7 @@ impl ToolyWorkbench {
                             .items_center()
                             .justify_between()
                             .child(div().text_xs().font_semibold().child("Automation"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(subtle_chip(mode_label, cx))
-                                    .child(subtle_chip("Portable", cx)),
-                            ),
+                            .child(subtle_chip(mode_label, cx)),
                     )
                     .child(
                         Switch::new("upd-switch-auto-check")

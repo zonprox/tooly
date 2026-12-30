@@ -189,7 +189,7 @@ pub fn build_command_index(data: &AppData, services: &AppServices) -> Vec<Comman
         ),
         cmd(
             "Check for Tooly Updates",
-            "Query GitHub Releases for a newer portable version",
+            "Query GitHub Releases for a newer version",
             "Updater",
             "check update latest version release tooly",
             ToolyAction::CheckForAppUpdate { manual: true },

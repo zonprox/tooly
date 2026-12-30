@@ -19,7 +19,7 @@ Tooly is a single-binary Windows 10/11 (`x86_64`) administration, remediation, a
 
 ## Highlights
 
-- **Single Portable Executable (`tooly.exe`) with Built-In Auto-Update**: Zero external runtime dependencies, native Windows 11 Mica backdrop, 7-resolution 3D glassmorphism icon, Per-Monitor V2 DPI awareness, long-path awareness, UAC `requireAdministrator` manifest, and built-in GitHub Releases auto-check & SHA-256 verified automatic self-update (atomic in-place swap + relaunch, configurable in the `Updates` sheet).
+- **Single Executable (`tooly.exe`) with Built-In Auto-Update**: Zero external runtime dependencies, native Windows 11 Mica backdrop, 7-resolution 3D glassmorphism icon, Per-Monitor V2 DPI awareness, long-path awareness, UAC `requireAdministrator` manifest, and built-in GitHub Releases auto-check & SHA-256 verified automatic self-update (atomic in-place swap + relaunch, configurable in the `Updates` sheet).
 - **Visual-First 6-Tab Guided Workbench**:
   - **Care**: Live 10-step endpoint diagnostics scanner with real-time progress bar, health score ring, hardware gauges (CPU, RAM, C: free space), and 1-click batch remediation.
   - **Fix**: Dedicated remediation ladders for **Windows** (DISM + SFC, Windows Update reset/policy, WMI, NTP, unified storage cleanup), **Network** (stack reset, SMB sharing, per-adapter IPv4/DNS/MTU), **Printers** (Server/Client/Both fixes, PrintNightmare CVE-2021-1678 posture, spooler repair, port probe), and **Office & Mail** (Word/Excel/PowerPoint quick repairs, M365 WAM reset, Outlook 100 GB expansion, 3-step PST relocation/new-default wizard).
@@ -54,7 +54,7 @@ crates/
 docs/
   assets/       README icon and workbench showcase visuals
 scripts/
-  package-and-upload.ps1  Manifest stamping, portable ZIP, standalone EXE, and SHA-256 checksums
+  package-and-upload.ps1  Manifest stamping, ZIP archive, standalone EXE, and SHA-256 checksums
 ```
 
 ## Requirements
@@ -75,17 +75,17 @@ cargo build --release --locked --target x86_64-pc-windows-msvc -p tooly-app
 
 ## Packaging & Automated Releases
 
-Build a local portable archive or full portable release bundle (standalone EXE, 4-entry portable ZIP, and `SHA256SUMS.txt`):
+Build a local ZIP archive or full release bundle (standalone EXE, 4-entry ZIP archive, and `SHA256SUMS.txt`):
 
 ```powershell
-# Portable 4-entry zip only
+# 4-entry zip only
 .\scripts\package-and-upload.ps1 -SkipUpload
 
-# Full portable release bundle into dist/
+# Full release bundle into dist/
 .\scripts\package-and-upload.ps1 -SkipUpload -ReleaseLayout -GenerateChecksums -OutputDir dist
 ```
 
-Pushing a semantic version tag matching `Cargo.toml` triggers [release.yml](.github/workflows/release.yml), which runs the full verification gate, builds all x64 portable distribution artifacts, generates SLSA build provenance attestations, and publishes the GitHub Release (automatically picked up by Tooly's built-in updater):
+Pushing a semantic version tag matching `Cargo.toml` triggers [release.yml](.github/workflows/release.yml), which runs the full verification gate, builds all x64 distribution artifacts, generates SLSA build provenance attestations, and publishes the GitHub Release (automatically picked up by Tooly's built-in updater):
 
 ```powershell
 git tag v0.2.0

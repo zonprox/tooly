@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [0.2.0] - 2026-12-30
 
 ### Added
-- **Built-In Portable Self-Updater (`SelfUpdateService`)**:
+- **Built-In Self-Updater (`SelfUpdateService`)**:
   - Automatic background update checks on startup and every 6 hours against official GitHub Releases (`zonprox/tooly`), with strictly validated HTTPS GitHub hosts and SemVer comparison.
   - Optional automatic self-update mode (`Auto-check updates` and `Auto-update` toggles persisted in `%LOCALAPPDATA%\Tooly\updater.json`, suppressible via `TOOLY_DISABLE_AUTO_UPDATE=1`) that defers cleanly while operations are active.
   - Mandatory `1.2x` disk headroom validation, SHA-256 checksum verification via `SHA256SUMS.txt` (or GitHub release asset digest), PE header validation, RAII `%TEMP%` staging cleanup, atomic in-place Windows executable swap with rollback on failure, automatic elevated relaunch (`--tooly-post-update`), and background startup cleanup of stale `.old`/`.new` artifacts.
@@ -35,7 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Expanded `live_windows_sandbox` with automated self-reverting live Windows Tweak and self-updater verification tests (`live_windows_tweak_scan_apply_rollback_and_zero_residue`, `live_windows_self_updater_atomic_swap_and_zero_residue`).
 
 ### Removed
-- Removed the unnecessary Inno Setup Windows installer (`installer/tooly.iss`, `-BuildInstaller` packaging flag, and `*-setup.exe` release artifact) in favor of the standalone portable executable (`tooly-vX.Y.Z-x86_64.exe`), 4-entry portable ZIP (`tooly-vX.Y.Z-x86_64-portable.zip`), and built-in verified self-updater.
+- Removed the unnecessary Inno Setup Windows installer (`installer/tooly.iss`, `-BuildInstaller` packaging flag, and `*-setup.exe` release artifact) and dropped the redundant `-portable` suffix/tag in favor of `tooly-vX.Y.Z-x86_64.exe`, `tooly-vX.Y.Z-x86_64.zip`, and built-in verified self-update.
 - Removed legacy remote PowerShell script downloader and execution pipeline (`execute_debloat_script`, `launch_win11_debloat`, `ToolyAction::RunDebloatSuite`, `custom_debloat_url`, `DebloatExecutionResult`) in favor of 100% offline native Rust engines.
 
 ## [0.1.0] - 2026-12-26

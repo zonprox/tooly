@@ -124,7 +124,7 @@ try {
 }
 
 $ZipName = if ($ReleaseLayout) {
-    "tooly-v$ResolvedVersion-x86_64-portable.zip"
+    "tooly-v$ResolvedVersion-x86_64.zip"
 } else {
     $OutputZip
 }
@@ -137,7 +137,7 @@ if (Test-Path $ZipFullPath) {
     Remove-Item -LiteralPath $ZipFullPath -Force
 }
 
-Write-Host "[3/5] Packaging strict 4-entry portable archive: $ZipFullPath"
+Write-Host "[3/5] Packaging strict 4-entry archive: $ZipFullPath"
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -159,7 +159,7 @@ try {
     $placeholderEntry = $zip.CreateEntry("Logs/placeholder.log", [System.IO.Compression.CompressionLevel]::Optimal)
     $writer = New-Object System.IO.StreamWriter($placeholderEntry.Open(), (New-Object System.Text.UTF8Encoding($false)))
     try {
-        $writer.WriteLine("Tooly portable runtime logs directory.")
+        $writer.WriteLine("Tooly runtime logs directory.")
     } finally {
         $writer.Dispose()
     }
