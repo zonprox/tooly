@@ -3,14 +3,15 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tooly_core::ToolyError;
 use tooly_core::domains::apps::{
-    OfficeService, OutlookService, PackageService, TuningService, compare_versions,
-    decode_mapi_ansi, decode_mapi_unicode,
+    OfficeService, OutlookService, PackageService, compare_versions, decode_mapi_ansi,
+    decode_mapi_unicode,
 };
 use tooly_core::domains::connectivity::{
     NetworkOrchestrator, PRINTER_ERROR_CATALOG, PrinterService, all_printer_role_fixes,
 };
 use tooly_core::domains::identity::{BACKUP_MANIFEST_FILE_NAME, BackupService, IdentityService};
 use tooly_core::domains::system::SystemHealthService;
+use tooly_core::domains::tuning::TuningService;
 use tooly_core::models::{
     AdapterDnsConfig, AdapterIpConfig, AppVersionState, CertExportFormat, CertStoreLocation,
     PointAndPrintPreset, PrinterRemediationRole, ProcessExecutionResult, WingetInstalledApp,
@@ -531,15 +532,16 @@ async fn identity_lockout_defense_and_backup_cert_robocopy_invariants() {
 }
 
 #[tokio::test]
-async fn packages_batch_sequences_vcredist_first_and_tuning_blocks_subdomain_bypass() {
+async fn packages_batch_sequences_vcredist_first_and_merges_ublock_forcelist() {
     let (runner, fs, reg, atomic, lock, _, logger) = make_common();
     let net = Arc::new(FakeNetwork::new(Some(fs.clone())));
     let tuning = Arc::new(TuningService::new(
         runner.clone(),
         fs.clone(),
+        reg.clone(),
         atomic,
         lock.clone(),
-        net.clone(),
+        None,
         Some(logger.clone()),
     ));
     let pkgs = PackageService::new(
@@ -554,6 +556,16 @@ async fn packages_batch_sequences_vcredist_first_and_tuning_blocks_subdomain_byp
     let ct = CancellationToken::new();
 
     assert_eq!(pkgs.get_catalog().len(), 10);
+
+    // Pre-existing corporate Chrome extension must be preserved during post-install merge
+    let fl_key = r"HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist";
+    reg.create_key(fl_key).unwrap();
+    reg.set_value(
+        fl_key,
+        "1",
+        &RegistryValue::String("corpext123;https://corp.local/update.xml".into()),
+    )
+    .unwrap();
 
     // Provide realistic UniKey download page HTML so scrape-to-zip resolution is exercised.
     net.set_download_payload(
@@ -573,39 +585,16 @@ async fn packages_batch_sequences_vcredist_first_and_tuning_blocks_subdomain_byp
     assert_eq!(results[0].app_id, "VCRedistAIO");
     assert!(results.iter().all(|r| r.success && r.temp_cleaned_up));
 
-    // Chrome post-install automatically sets uBlock Origin Lite policy in HKLM & HKCU
-    assert!(reg.value_exists(
-        r"HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist",
-        "1"
-    ));
-
-    // Hardened debloat URL whitelist rejects HTTP, unknown repos, AND evil.github.com subdomain bypass!
-    assert!(TuningService::validate_debloat_url("https://debloat.raphi.re/").is_ok());
-    assert!(
-        TuningService::validate_debloat_url(
-            "https://raw.githubusercontent.com/ChrisTitusTech/winutil/main/winutil.ps1"
-        )
-        .is_ok()
-    );
-    assert!(TuningService::validate_debloat_url("http://debloat.raphi.re/").is_err());
-    assert!(
-        TuningService::validate_debloat_url("https://evil.github.com/ChrisTitusTech/winutil/p.ps1")
-            .is_err()
+    // Chrome post-install merges uBlock Origin Lite at slot 2 without clobbering slot 1
+    assert_eq!(
+        reg.get_string(fl_key, "1").as_deref(),
+        Some("corpext123;https://corp.local/update.xml")
     );
     assert!(
-        TuningService::validate_debloat_url(
-            "https://raw.githubusercontent.com/attacker/repo/x.ps1"
-        )
-        .is_err()
+        reg.get_string(fl_key, "2")
+            .unwrap_or_default()
+            .starts_with("ddkjiahejlhfcafbddmgiahcphecmpfh;")
     );
-
-    // HTML landing page is rejected cleanly
-    net.set_download_payload(
-        "https://debloat.raphi.re/",
-        b"<!DOCTYPE html><html><body>Error</body></html>".to_vec(),
-    );
-    let html_res = tuning.launch_win11_debloat(None, &ct).await.unwrap();
-    assert!(!html_res.syntax_valid && !html_res.execution_success && html_res.exit_code == -2);
 }
 
 #[tokio::test]
@@ -665,9 +654,10 @@ async fn package_catalog_version_comparison_and_status_classification() {
     let tuning = Arc::new(TuningService::new(
         runner.clone(),
         fs.clone(),
+        reg.clone(),
         atomic,
         lock.clone(),
-        net.clone(),
+        None,
         Some(logger.clone()),
     ));
     let pkgs = PackageService::new(
@@ -764,9 +754,10 @@ async fn package_upgrade_closes_processes_avoids_false_success_and_logs_failures
     let tuning = Arc::new(TuningService::new(
         runner.clone(),
         fs.clone(),
+        reg.clone(),
         atomic,
         lock.clone(),
-        net.clone(),
+        None,
         Some(logger.clone()),
     ));
     let pkgs = PackageService::new(

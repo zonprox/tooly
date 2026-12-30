@@ -4,8 +4,31 @@ use crate::utilities::registry_path::RegistryPathNormalizer;
 use crate::{Result, ToolyError};
 use chrono::{Local, Utc};
 use parking_lot::RwLock;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Granular registry snapshot target for transactional multi-key mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryBackupTarget {
+    /// Captures the full key subtree (emits `[-Key]` + recursive contents, or `[-Key]` sentinel if absent).
+    FullKey(String),
+    /// Captures only the specified values on a shared Windows or service key.
+    /// Existing values are restored verbatim; absent values emit `"Name"=-` so rollback deletes only added entries.
+    /// If the parent key itself did not exist before mutation, emits `[-Key]`.
+    Values {
+        key_path: String,
+        value_names: Vec<String>,
+    },
+}
+
+enum MergedTarget {
+    FullKey(String),
+    Values {
+        key_path: String,
+        value_names: BTreeSet<String>,
+    },
+}
 
 /// Transactional Windows Registry safety engine with UTF-16LE `.reg` snapshots,
 /// reversible `[-KeyPath]` rollback sentinels, and session rollback history.
@@ -69,7 +92,7 @@ impl AtomicRegistryService {
             self.generate_reg_content(&standard, &sub_key)
         };
 
-        let utf16_bytes = encode_utf16_le_with_bom(&content);
+        let utf16_bytes = encode_reg_file_utf16(&content);
         self.fs.write_bytes(&backup_path, &utf16_bytes)?;
 
         let record = RollbackRecord {
@@ -90,6 +113,190 @@ impl AtomicRegistryService {
         }
 
         Ok(backup_path)
+    }
+
+    /// Exports one combined UTF-16LE `.reg` snapshot covering multiple keys and/or targeted values.
+    /// Records a single session `RollbackRecord` so an entire tweak or policy batch undoes in one click.
+    pub fn export_batch_backup(
+        &self,
+        targets: &[RegistryBackupTarget],
+        description: &str,
+    ) -> Result<String> {
+        if targets.is_empty() {
+            return Err(ToolyError::Validation(
+                "Registry batch backup targets cannot be empty.".into(),
+            ));
+        }
+
+        let mut merged: BTreeMap<String, MergedTarget> = BTreeMap::new();
+        for target in targets {
+            match target {
+                RegistryBackupTarget::FullKey(raw) => {
+                    let std_path = RegistryPathNormalizer::to_standard_format(raw)?;
+                    let (_, sub_key) = RegistryPathNormalizer::split_hive_and_subkey(&std_path)?;
+                    if sub_key.is_empty() {
+                        return Err(ToolyError::Registry(
+                            "Refusing to emit root-hive deletion sentinel.".into(),
+                        ));
+                    }
+                    merged.insert(
+                        std_path.to_ascii_lowercase(),
+                        MergedTarget::FullKey(std_path),
+                    );
+                }
+                RegistryBackupTarget::Values {
+                    key_path,
+                    value_names,
+                } => {
+                    let std_path = RegistryPathNormalizer::to_standard_format(key_path)?;
+                    let (_, sub_key) = RegistryPathNormalizer::split_hive_and_subkey(&std_path)?;
+                    if sub_key.is_empty() {
+                        return Err(ToolyError::Registry(
+                            "Refusing to snapshot root hive without subkey.".into(),
+                        ));
+                    }
+                    let key_low = std_path.to_ascii_lowercase();
+                    match merged.get_mut(&key_low) {
+                        Some(MergedTarget::FullKey(_)) => {}
+                        Some(MergedTarget::Values {
+                            value_names: existing,
+                            ..
+                        }) => {
+                            for name in value_names {
+                                existing.insert(name.clone());
+                            }
+                        }
+                        None => {
+                            let set: BTreeSet<String> = value_names.iter().cloned().collect();
+                            merged.insert(
+                                key_low,
+                                MergedTarget::Values {
+                                    key_path: std_path,
+                                    value_names: set,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        self.fs.create_dir_all(&self.backup_root)?;
+
+        let mut slug = RegistryPathNormalizer::to_safe_filename_slug(description);
+        if slug.is_empty() {
+            slug = "Batch".to_string();
+        } else if slug.len() > 48 {
+            slug.truncate(48);
+        }
+        let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f");
+        let backup_path = format!(
+            "{}\\RegistryBackup_{slug}_{ts}.reg",
+            self.backup_root.trim_end_matches(['\\', '/'])
+        );
+
+        let mut content = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
+        let mut first_key: Option<String> = None;
+
+        for entry in merged.values() {
+            match entry {
+                MergedTarget::FullKey(std_path) => {
+                    if first_key.is_none() {
+                        first_key = Some(std_path.clone());
+                    }
+                    if !self.registry.key_exists(std_path) {
+                        content.push_str(&format!("[-{std_path}]\r\n\r\n"));
+                    } else {
+                        content.push_str(&format!("[-{std_path}]\r\n\r\n"));
+                        self.write_key_recursive(std_path, &mut content);
+                    }
+                }
+                MergedTarget::Values {
+                    key_path,
+                    value_names,
+                } => {
+                    if first_key.is_none() {
+                        first_key = Some(key_path.clone());
+                    }
+                    if !self.registry.key_exists(key_path) {
+                        content.push_str(&format!("[-{key_path}]\r\n\r\n"));
+                    } else {
+                        content.push_str(&format!("[{key_path}]\r\n"));
+                        for name in value_names {
+                            if let Some(val) = self.registry.get_value(key_path, name) {
+                                content.push_str(&format_reg_assignment(name, &val));
+                            } else {
+                                content.push_str(&format_reg_value_delete(name));
+                            }
+                            content.push_str("\r\n");
+                        }
+                        content.push_str("\r\n");
+                    }
+                }
+            }
+        }
+
+        let utf16_bytes = encode_reg_file_utf16(&content);
+        self.fs.write_bytes(&backup_path, &utf16_bytes)?;
+
+        let key_summary = match first_key {
+            Some(first) if merged.len() == 1 => first,
+            Some(first) => format!("{first} (+{} keys)", merged.len() - 1),
+            None => "Batch".to_string(),
+        };
+
+        let record = RollbackRecord {
+            id: Uuid::new_v4().to_string(),
+            created_at: Local::now(),
+            key_path: key_summary.clone(),
+            description: description.to_string(),
+            backup_path: backup_path.clone(),
+            rolled_back: false,
+        };
+        self.session_records.write().push(record);
+
+        if let Some(logger) = &self.logger {
+            logger.debug(
+                "AtomicRegistry",
+                format!(
+                    "Exported batch snapshot ({} targets: '{key_summary}') -> '{backup_path}'",
+                    merged.len()
+                ),
+            );
+        }
+
+        Ok(backup_path)
+    }
+
+    /// Executes `mutation_fn` guarded by a single combined pre-mutation snapshot for all `targets`.
+    /// Automatically rolls back the entire batch if `mutation_fn` returns `Err` or `Ok(false)`.
+    pub fn execute_atomic_batch_mutation<F>(
+        &self,
+        targets: &[RegistryBackupTarget],
+        description: &str,
+        mutation_fn: F,
+    ) -> OperationResult
+    where
+        F: FnOnce(&dyn RegistryService) -> Result<bool>,
+    {
+        let backup_path = match self.export_batch_backup(targets, description) {
+            Ok(path) => path,
+            Err(err) => {
+                if let Some(logger) = &self.logger {
+                    logger.error(
+                        "AtomicRegistry",
+                        format!("Batch backup failed before '{description}': {err}"),
+                    );
+                }
+                return OperationResult::fail_with_detail(
+                    format!("Backup failed before '{description}': {err}"),
+                    None,
+                    Some(err.to_string()),
+                );
+            }
+        };
+
+        self.run_guarded_mutation(backup_path, description, mutation_fn)
     }
 
     /// Executes `mutation_fn` guarded by an automatic pre-mutation snapshot.
@@ -120,6 +327,18 @@ impl AtomicRegistryService {
             }
         };
 
+        self.run_guarded_mutation(backup_path, description, mutation_fn)
+    }
+
+    fn run_guarded_mutation<F>(
+        &self,
+        backup_path: String,
+        description: &str,
+        mutation_fn: F,
+    ) -> OperationResult
+    where
+        F: FnOnce(&dyn RegistryService) -> Result<bool>,
+    {
         match mutation_fn(self.registry.as_ref()) {
             Ok(true) => {
                 if let Some(logger) = &self.logger {
@@ -240,7 +459,7 @@ impl AtomicRegistryService {
         value_names.sort();
         for name in value_names {
             if let Some(val) = self.registry.get_value(path, &name) {
-                out.push_str(&format_reg_value(&name, &val));
+                out.push_str(&format_reg_assignment(&name, &val));
                 out.push_str("\r\n");
             }
         }
@@ -326,7 +545,8 @@ impl AtomicRegistryService {
     }
 }
 
-fn encode_utf16_le_with_bom(text: &str) -> Vec<u8> {
+/// Encodes Windows Registry Editor 5.00 text as UTF-16LE with BOM.
+pub fn encode_reg_file_utf16(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(2 + text.len() * 2);
     bytes.extend_from_slice(&[0xFF, 0xFE]);
     for unit in text.encode_utf16() {
@@ -401,7 +621,16 @@ fn format_hex_csv(bytes: &[u8]) -> String {
         .join(",")
 }
 
-fn format_reg_value(name: &str, value: &RegistryValue) -> String {
+fn format_reg_value_delete(name: &str) -> String {
+    if name.is_empty() {
+        "@=-".to_string()
+    } else {
+        format!("\"{}\"=-", escape_reg_string(name))
+    }
+}
+
+/// Formats a single `.reg` value assignment line (`@=...` or `"Name"=...`).
+pub fn format_reg_assignment(name: &str, value: &RegistryValue) -> String {
     let prefix = if name.is_empty() {
         "@".to_string()
     } else {

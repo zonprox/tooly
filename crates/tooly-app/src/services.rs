@@ -29,7 +29,7 @@ pub struct AppServices {
     pub telemetry: Arc<dyn SystemTelemetryService>,
     pub host_identity: Arc<dyn HostIdentityProvider>,
 
-    // 4 streamlined operational domain facades + smart diagnostics engine
+    // Streamlined operational domain facades + smart diagnostics engine
     pub system_health: Arc<SystemHealthService>,
     pub net_orch: Arc<NetworkOrchestrator>,
     pub printers: Arc<PrinterService>,
@@ -158,9 +158,10 @@ impl AppServices {
         let tuning = Arc::new(TuningService::new(
             runner.clone(),
             fs.clone(),
+            registry.clone(),
             atomic_registry.clone(),
             lock_guard.clone(),
-            network.clone(),
+            Some(wmi.clone()),
             Some(logger.clone()),
         ));
 

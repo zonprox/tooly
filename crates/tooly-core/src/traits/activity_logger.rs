@@ -6,7 +6,7 @@ pub trait ActivityLogger: Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<ActivityLogEntry>;
 }
 
-impl dyn ActivityLogger {
+impl dyn ActivityLogger + '_ {
     pub fn debug(&self, component: &str, message: impl AsRef<str>) {
         self.log(LogLevel::Debug, component, message.as_ref());
     }

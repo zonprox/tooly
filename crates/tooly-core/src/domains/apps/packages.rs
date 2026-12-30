@@ -1,8 +1,8 @@
-use crate::domains::apps::tuning::TuningService;
 use crate::domains::apps::winget_parser::{
     EXIT_ALREADY_INSTALLED, EXIT_MULTIPLE_APPLICATIONS_FOUND, EXIT_REBOOT_REQUIRED, EXIT_SUCCESS,
     WingetCliParser,
 };
+use crate::domains::tuning::TuningService;
 use crate::models::{
     AppCatalogItem, AppInstallMode, AppInstallResult, AppVersionState, CatalogAppStatus,
     ProcessExecutionResult, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,

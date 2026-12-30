@@ -193,18 +193,6 @@ pub struct WingetStatus {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DebloatExecutionResult {
-    pub tool_name: String,
-    pub script_url: String,
-    pub syntax_valid: bool,
-    pub execution_success: bool,
-    pub exit_code: i32,
-    pub temp_cleaned_up: bool,
-    pub output: String,
-    pub message: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WingetPackage {
     pub name: String,

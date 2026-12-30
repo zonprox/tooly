@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/zonprox/tooly/security/advisories/new
+    about: Privately report security issues instead of opening a public issue.
+  - name: View Changelog
+    url: https://github.com/zonprox/tooly/blob/main/CHANGELOG.md
+    about: Review recent releases and unreleased changes.

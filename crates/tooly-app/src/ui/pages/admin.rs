@@ -1,5 +1,5 @@
 use crate::assets::Lucide;
-use crate::state::{AdminDetail, AdminSection, DomainActionChoice, ToolyAction};
+use crate::state::{AdminDetail, AdminSection, DomainActionChoice, ToolyAction, TweakTopic};
 use crate::theme::{
     color_accent_indigo, color_danger, color_primary, color_success, color_warning, status_dot,
     subtle_chip, surface,
@@ -17,9 +17,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
-};
-use tooly_core::domains::apps::tuning::{
-    DEFAULT_BROWSER_DEBLOAT_URL, DEFAULT_SOPHIA_URL, DEFAULT_WIN11_DEBLOAT_URL, DEFAULT_WINUTIL_URL,
 };
 
 pub fn render_admin(
@@ -828,20 +825,9 @@ fn render_domain_wizard(
 }
 
 fn render_defaults(
-    view: &mut ToolyWorkbench,
+    _view: &mut ToolyWorkbench,
     cx: &mut Context<ToolyWorkbench>,
 ) -> impl IntoElement {
-    let t = cx.theme().clone();
-    let busy = view.data.is_busy();
-    let custom_open = view.data.tuning_custom_open;
-
-    let suites = [
-        ("Win11Debloat", DEFAULT_WIN11_DEBLOAT_URL),
-        ("BrowserDebloat", DEFAULT_BROWSER_DEBLOAT_URL),
-        ("WinUtil", DEFAULT_WINUTIL_URL),
-        ("Sophia Script", DEFAULT_SOPHIA_URL),
-    ];
-
     div()
         .flex()
         .flex_col()
@@ -921,104 +907,63 @@ fn render_defaults(
                         .child(div().text_xs().font_semibold().child("uBlock Lite")),
                 ),
         )
-        // Debloat Suites
+        // Quick Shortcuts to Native Clean-Room Tweak Wizards
         .child(
             surface(cx)
-                .overflow_hidden()
+                .p(px(12.0))
                 .flex()
-                .flex_col()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
-                        .px(px(14.0))
-                        .py(px(10.0))
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap(px(8.0))
+                        .child(medallion(
+                            Lucide::WandSparkles,
+                            color_accent_indigo(cx),
+                            MedallionSize::Sm,
+                            cx,
+                        ))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(medallion(
-                                    Lucide::WandSparkles,
-                                    color_accent_indigo(cx),
-                                    MedallionSize::Sm,
-                                    cx,
-                                ))
-                                .child(div().text_xs().font_semibold().child("Debloat Suites")),
-                        )
-                        .child(
-                            Button::new("def-custom-url-tog")
-                                .xsmall()
-                                .ghost()
-                                .label("Custom URL")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.data.tuning_custom_open = !this.data.tuning_custom_open;
-                                    cx.notify();
-                                })),
+                                .text_xs()
+                                .font_semibold()
+                                .child("System & Browser Tweak"),
                         ),
                 )
-                .children(suites.into_iter().map(|(name, url)| {
-                    let n = name.to_string();
-                    let u = url.to_string();
+                .child(
                     div()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .border_t_1()
-                        .border_color(t.border)
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .child(div().text_xs().font_medium().child(name))
-                        .child(
-                            Button::new(SharedString::from(format!("def-suite-{name}")))
-                                .xsmall()
-                                .secondary()
-                                .disabled(busy)
-                                .label("Launch")
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.dispatch_action(
-                                        ToolyAction::RunDebloatSuite {
-                                            tool_name: n.clone(),
-                                            url: u.clone(),
-                                        },
-                                        w,
-                                        cx,
-                                    );
-                                })),
-                        )
-                }))
-                .children(custom_open.then(|| {
-                    div()
-                        .p(px(12.0))
-                        .border_t_1()
-                        .border_color(t.border)
-                        .flex()
                         .gap(px(6.0))
                         .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&view.inputs.custom_debloat_url).small()),
-                        )
-                        .child(
-                            Button::new("def-custom-run")
-                                .small()
-                                .warning()
-                                .disabled(busy)
-                                .label("Run")
+                            Button::new("def-open-win-tweak")
+                                .xsmall()
+                                .secondary()
+                                .label("Windows")
                                 .on_click(cx.listener(|this, _, w, cx| {
-                                    let url =
-                                        this.inputs.custom_debloat_url.read(cx).value().to_string();
                                     this.dispatch_action(
-                                        ToolyAction::RunDebloatSuite {
-                                            tool_name: "CustomDebloat".into(),
-                                            url,
-                                        },
+                                        ToolyAction::OpenTweakTopic(Some(TweakTopic::Windows)),
                                         w,
                                         cx,
                                     );
                                 })),
                         )
-                })),
+                        .child(
+                            Button::new("def-open-br-tweak")
+                                .xsmall()
+                                .secondary()
+                                .label("Browsers")
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.dispatch_action(
+                                        ToolyAction::OpenTweakTopic(Some(TweakTopic::Browsers)),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
         )
 }

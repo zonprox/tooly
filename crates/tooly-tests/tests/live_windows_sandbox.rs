@@ -2,12 +2,20 @@
 //! Every test isolates state inside a UUID-scoped HKCU key and `%TEMP%` directory
 //! with RAII Drop cleanup guaranteeing zero host residue.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
-use tooly_core::models::LogLevel;
-use tooly_core::safety::{AtomicRegistryService, ResourceGuard};
+use tooly_core::ToolyError;
+use tooly_core::domains::tuning::{TuningService, is_protected_appx};
+use tooly_core::models::{
+    BrowserDebloatPlan, BrowserOptionId, BrowserSelection, LogLevel, SupportedBrowser,
+    TweakApplyState, WindowsDebloatPlan,
+};
+use tooly_core::safety::{
+    AtomicRegistryService, ProcessLockGuard, RegistryBackupTarget, ResourceGuard,
+};
 use tooly_core::traits::{
     ActivityLogger, ElevationService, FileSystemService, HostIdentityProvider, NetworkService,
     ProcessRunner, RegistryService, RegistryValue, SystemTelemetryService, WmiService,
@@ -137,4 +145,356 @@ async fn live_windows_process_network_wmi_security_and_telemetry() {
     assert!(!snap.os_description.is_empty());
     assert!(snap.memory_total_bytes > 0);
     assert!(snap.system_drive_total_bytes > 0);
+}
+
+struct PanicSafeRollbackGuard {
+    atomic: Arc<AtomicRegistryService>,
+    record_id: Option<String>,
+}
+
+impl PanicSafeRollbackGuard {
+    fn arm(&mut self, record_id: String) {
+        self.record_id = Some(record_id);
+    }
+
+    fn rollback_now(&mut self) -> bool {
+        if let Some(id) = self.record_id.take() {
+            self.atomic.rollback_by_id(&id).unwrap_or(false)
+        } else {
+            true
+        }
+    }
+}
+
+impl Drop for PanicSafeRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.record_id.take() {
+            let _ = self.atomic.rollback_by_id(&id);
+        }
+    }
+}
+
+fn snapshot_key_values(
+    reg: &WinRegistryService,
+    key_path: &str,
+) -> (bool, BTreeMap<String, RegistryValue>) {
+    if !reg.key_exists(key_path) {
+        return (false, BTreeMap::new());
+    }
+    let mut map = BTreeMap::new();
+    for name in reg.value_names(key_path) {
+        if let Some(val) = reg.get_value(key_path, &name) {
+            map.insert(name, val);
+        }
+    }
+    (true, map)
+}
+
+#[tokio::test]
+#[ignore = "live-windows"]
+async fn live_windows_tweak_scan_apply_rollback_and_zero_residue() {
+    let reg = Arc::new(WinRegistryService::new());
+    let fs = Arc::new(WinFileSystemService::new());
+    let runner = Arc::new(WinProcessRunner::new());
+    let wmi = Arc::new(WinWmiService::new());
+    let tmp = TempDir::new().unwrap();
+    let backup_dir = tmp.path().join("RegBackups");
+    let atomic = Arc::new(AtomicRegistryService::new(
+        reg.clone(),
+        fs.clone(),
+        None,
+        backup_dir.to_string_lossy().into_owned(),
+    ));
+    let lock = Arc::new(ProcessLockGuard::new(runner.clone(), fs.clone(), None));
+    let tuning = TuningService::new(
+        runner.clone(),
+        fs.clone(),
+        reg.clone(),
+        atomic.clone(),
+        lock,
+        Some(wmi),
+        None,
+    );
+    let ct = CancellationToken::new();
+    let is_elevated = WinElevationService::new().is_elevated();
+
+    // 1. Live full host discovery (OS build, Win10/11 tweaks, services, AppX bloat, Chrome/Edge)
+    let env = tuning.scan_full("", &ct).await.unwrap();
+    assert!(env.os_build.is_some(), "Expected live OS build from HKLM");
+    assert!(env.bloat_scanned);
+    assert!(!env.tweaks.is_empty());
+    assert!(env.bloat_apps.len() >= 120);
+    assert!(env.bloat_apps.iter().all(|a| !is_protected_appx(&a.id)));
+    assert_eq!(env.browsers.len(), 2);
+
+    let applied_count = env
+        .tweaks
+        .iter()
+        .filter(|t| t.state == TweakApplyState::Applied)
+        .count();
+    let detected_bloat: Vec<_> = env.bloat_apps.iter().filter(|a| a.is_detected()).collect();
+    let installed_browsers: Vec<String> = env
+        .browsers
+        .iter()
+        .map(|b| {
+            format!(
+                "{}={}({} pol)",
+                b.browser.short_name(),
+                if b.installed { "installed" } else { "missing" },
+                b.managed_policy_count
+            )
+        })
+        .collect();
+    println!(
+        "[LIVE TWEAK SCAN] elevated={is_elevated} os_build={:?} win11={} tweaks={applied_count}/{} services={} bloat={}/{} browsers=[{}]",
+        env.os_build,
+        env.is_windows_11,
+        env.tweaks.len(),
+        env.services.len(),
+        detected_bloat.len(),
+        env.bloat_apps.len(),
+        installed_browsers.join(", ")
+    );
+    for app in &detected_bloat {
+        println!(
+            "  [BLOAT] {} ({}) user={} prov={} desktop={}",
+            app.display_name,
+            app.id,
+            app.installed_for_user,
+            app.provisioned_online,
+            app.installed_desktop
+        );
+    }
+
+    // 2. Live Windows Registry batch value-level backup + 1-click rollback in UUID HKCU sandbox
+    let shared_key = format!(
+        r"HKCU\Software\Tooly_LiveTweakShared_{}",
+        Uuid::new_v4().simple()
+    );
+    let new_key = format!(
+        r"HKCU\Software\Tooly_LiveTweakNew_{}",
+        Uuid::new_v4().simple()
+    );
+    let _g1 = RegCleanupGuard {
+        reg: reg.clone(),
+        key_path: shared_key.clone(),
+    };
+    let _g2 = RegCleanupGuard {
+        reg: reg.clone(),
+        key_path: new_key.clone(),
+    };
+    reg.create_key(&shared_key).unwrap();
+    reg.set_value(
+        &shared_key,
+        "KeepMe",
+        &RegistryValue::String("Intact".into()),
+    )
+    .unwrap();
+    reg.set_value(&shared_key, "Start", &RegistryValue::DWord(2))
+        .unwrap();
+
+    let batch_targets = [
+        RegistryBackupTarget::Values {
+            key_path: shared_key.clone(),
+            value_names: vec!["Start".into(), "AddedFlag".into()],
+        },
+        RegistryBackupTarget::FullKey(new_key.clone()),
+    ];
+    let batch_op = atomic.execute_atomic_batch_mutation(&batch_targets, "Live Batch Check", |r| {
+        r.set_value(&shared_key, "Start", &RegistryValue::DWord(4))?;
+        r.set_value(&shared_key, "AddedFlag", &RegistryValue::DWord(1))?;
+        r.create_key(&new_key)?;
+        r.set_value(&new_key, "Policy", &RegistryValue::DWord(0))?;
+        Ok(true)
+    });
+    assert!(batch_op.success);
+    assert_eq!(reg.get_u32(&shared_key, "Start"), Some(4));
+    assert_eq!(reg.get_u32(&shared_key, "AddedFlag"), Some(1));
+    assert!(reg.key_exists(&new_key));
+
+    let batch_rb_id = atomic.session_rollbacks().last().unwrap().id.clone();
+    assert!(atomic.rollback_by_id(&batch_rb_id).unwrap());
+    assert_eq!(
+        reg.get_string(&shared_key, "KeepMe").as_deref(),
+        Some("Intact")
+    );
+    assert_eq!(reg.get_u32(&shared_key, "Start"), Some(2));
+    assert!(!reg.value_exists(&shared_key, "AddedFlag"));
+    assert!(!reg.key_exists(&new_key));
+    println!("[LIVE BATCH REGISTRY] Value-level apply + 1-click rollback verified OK");
+
+    // 3. Live safe HKCU-only tweak apply -> probe Applied -> immediate panic-safe 1-click rollback
+    let hkcu_candidates: &[(&str, &str)] = &[
+        (
+            "taskbar_end_task",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings",
+        ),
+        (
+            "classic_context_menu",
+            r"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}",
+        ),
+        (
+            "show_hidden_files",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        ),
+        (
+            "explorer_to_this_pc",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        ),
+        (
+            "show_file_extensions",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        ),
+    ];
+
+    if let Some(&(tweak_id, inspect_key)) = hkcu_candidates.iter().find(|&&(id, _)| {
+        env.tweaks
+            .iter()
+            .any(|t| t.id == id && t.state == TweakApplyState::Default)
+    }) {
+        let before_snap = snapshot_key_values(&reg, inspect_key);
+        let mut guard = PanicSafeRollbackGuard {
+            atomic: atomic.clone(),
+            record_id: None,
+        };
+
+        let receipt = tuning
+            .run_windows_debloat(
+                &WindowsDebloatPlan {
+                    tweak_ids: vec![tweak_id.into()],
+                    service_ids: Vec::new(),
+                    bloat_app_ids: Vec::new(),
+                    bloat_all_users: false,
+                    restart_explorer: false,
+                    create_restore_point: false,
+                },
+                "",
+                &ct,
+            )
+            .await
+            .unwrap();
+        assert!(receipt.success);
+        let rb_id = atomic.session_rollbacks().last().unwrap().id.clone();
+        guard.arm(rb_id);
+
+        let mid = tuning.scan_fast("");
+        let mid_tw = mid.tweaks.iter().find(|t| t.id == tweak_id).unwrap();
+        assert_eq!(mid_tw.state, TweakApplyState::Applied);
+
+        assert!(guard.rollback_now());
+        let after_snap = snapshot_key_values(&reg, inspect_key);
+        assert_eq!(
+            before_snap, after_snap,
+            "Host HKCU state for '{tweak_id}' was not restored identically"
+        );
+        let post = tuning.scan_fast("");
+        let post_tw = post.tweaks.iter().find(|t| t.id == tweak_id).unwrap();
+        assert_eq!(post_tw.state, TweakApplyState::Default);
+        println!(
+            "[LIVE HKCU TWEAK] Applied '{tweak_id}', verified Applied, rolled back & restored exact pre-test state OK"
+        );
+    }
+
+    // 4. Protected AppX denylist rejects Microsoft.WindowsStore without touching host
+    let bad_appx = tuning
+        .run_windows_debloat(
+            &WindowsDebloatPlan {
+                tweak_ids: Vec::new(),
+                service_ids: Vec::new(),
+                bloat_app_ids: vec!["Microsoft.WindowsStore".into()],
+                bloat_all_users: true,
+                restart_explorer: false,
+                create_restore_point: false,
+            },
+            "",
+            &ct,
+        )
+        .await;
+    assert!(matches!(bad_appx, Err(ToolyError::SecurityViolation(_))));
+    println!("[LIVE APPX DENYLIST] Protected Microsoft.WindowsStore blocked cleanly OK");
+
+    // 5. Real UTF-16LE .reg export for Chrome & Edge into TempDir (auto-cleaned on drop)
+    for &browser in SupportedBrowser::ALL {
+        let out_file = tmp.path().join(format!(
+            "live_{}_policies.reg",
+            browser.short_name().to_ascii_lowercase()
+        ));
+        let out_str = out_file.to_string_lossy().into_owned();
+        let count = tuning
+            .export_browser_policies_reg(
+                &BrowserSelection {
+                    browser,
+                    option_ids: BrowserOptionId::ALL.to_vec(),
+                    remove_obsolete: true,
+                },
+                &out_str,
+            )
+            .unwrap();
+        assert!(count >= 30);
+        let raw = std::fs::read(&out_file).unwrap();
+        assert_eq!(&raw[..2], &[0xFF, 0xFE]);
+        let u16s: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let text = String::from_utf16(&u16s).unwrap();
+        assert!(text.contains("Windows Registry Editor Version 5.00"));
+        assert!(text.contains("ExtensionInstallForcelist"));
+    }
+    println!("[LIVE BROWSER .REG EXPORT] Chrome & Edge UTF-16LE .reg export verified OK");
+
+    // 6. Optional elevated live HKLM Browser Telemetry policy round-trip (non-extension, instant rollback)
+    if is_elevated {
+        let target_browser = env
+            .browsers
+            .iter()
+            .find(|b| b.installed)
+            .map(|b| b.browser)
+            .unwrap_or(SupportedBrowser::Edge);
+        let policy_root = target_browser.policy_root();
+        let before_pol = snapshot_key_values(&reg, policy_root);
+        let mut pol_guard = PanicSafeRollbackGuard {
+            atomic: atomic.clone(),
+            record_id: None,
+        };
+
+        let receipt = tuning.run_browser_debloat(&BrowserDebloatPlan {
+            browsers: vec![BrowserSelection {
+                browser: target_browser,
+                option_ids: vec![BrowserOptionId::Telemetry],
+                remove_obsolete: false,
+            }],
+        });
+        assert!(receipt.success);
+        let rb_id = atomic.session_rollbacks().last().unwrap().id.clone();
+        pol_guard.arm(rb_id);
+
+        let mid = tuning.scan_fast("");
+        let b_mid = mid
+            .browsers
+            .iter()
+            .find(|b| b.browser == target_browser)
+            .unwrap();
+        let tel_opt = b_mid
+            .options
+            .iter()
+            .find(|o| o.id == BrowserOptionId::Telemetry)
+            .unwrap();
+        assert!(tel_opt.is_fully_applied());
+
+        assert!(pol_guard.rollback_now());
+        let after_pol = snapshot_key_values(&reg, policy_root);
+        assert_eq!(
+            before_pol, after_pol,
+            "Host HKLM browser policy key was not restored identically"
+        );
+        println!(
+            "[LIVE HKLM BROWSER POLICY] Applied {} Telemetry policies, verified Active, rolled back identically OK",
+            target_browser.short_name()
+        );
+    } else {
+        println!("[LIVE HKLM BROWSER POLICY] Skipped HKLM write (process is not elevated)");
+    }
 }

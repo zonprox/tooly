@@ -1,7 +1,7 @@
 use crate::services::AppServices;
 use crate::state::{
     AdminDetail, AdminSection, AppData, AppsMode, BackupMode, CommandEntry, FixDetail, FixTopic,
-    GuidedTab, SheetKind, ToolyAction,
+    GuidedTab, SheetKind, ToolyAction, TweakTopic,
 };
 use tooly_core::domains::all_printer_role_fixes;
 use tooly_core::models::{
@@ -90,6 +90,41 @@ pub fn build_command_index(data: &AppData, services: &AppServices) -> Vec<Comman
             ToolyAction::CleanUninstallOffice(OfficeCleanUninstallOptions::default()),
         ),
         cmd(
+            "Tweak -> Hub",
+            "Windows and Browser debloat hub",
+            "Tweak",
+            "tweak debloat hub windows browser optimize",
+            ToolyAction::OpenTweakTopic(None),
+        ),
+        cmd(
+            "Tweak -> Windows",
+            "Win10/11 tweaks, bloat services, AppX cleaner",
+            "Tweak",
+            "tweak windows debloat telemetry copilot services appx bloatware",
+            ToolyAction::OpenTweakTopic(Some(TweakTopic::Windows)),
+        ),
+        cmd(
+            "Tweak -> Browsers",
+            "Chrome and Edge policy debloat + uBlock Lite",
+            "Tweak",
+            "tweak browser chrome edge policy debloat ublock copilot",
+            ToolyAction::OpenTweakTopic(Some(TweakTopic::Browsers)),
+        ),
+        cmd(
+            "Scan Tweak Environment",
+            "Refresh OS tweaks, services, AppX bloat, browsers",
+            "Tweak",
+            "scan tweak debloat appx browsers refresh",
+            ToolyAction::ScanTweakEnvironment,
+        ),
+        cmd(
+            "Restart Windows Explorer",
+            "Restart explorer.exe to apply shell tweaks",
+            "Tweak",
+            "restart explorer taskbar shell",
+            ToolyAction::RestartExplorer,
+        ),
+        cmd(
             "Backup -> Profile Backup",
             "Robocopy profile, bookmarks, certificates, SHA-256 manifest",
             "Backup",
@@ -118,10 +153,10 @@ pub fn build_command_index(data: &AppData, services: &AppServices) -> Vec<Comman
             ToolyAction::OpenAdminSection(AdminSection::Domain),
         ),
         cmd(
-            "Admin -> Defaults & Debloat",
-            "Chrome, Foxit, uBlock Origin Lite, verified debloat suites",
+            "Admin -> Defaults",
+            "Chrome, Foxit PDF, uBlock Origin Lite",
             "Admin",
-            "defaults chrome foxit ublock debloat winutil",
+            "defaults chrome foxit ublock",
             ToolyAction::OpenAdminSection(AdminSection::Defaults),
         ),
         cmd(

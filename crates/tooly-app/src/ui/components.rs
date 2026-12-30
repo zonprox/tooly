@@ -311,10 +311,10 @@ pub fn labeled_input(
         .child(input)
 }
 
-/// Compact 3-step horizontal Stepper bar wrapping `gpui_component::Stepper`.
+/// Compact multi-step horizontal Stepper bar wrapping `gpui_component::Stepper`.
 pub fn wizard_stepper<V: 'static>(
     id: &'static str,
-    labels: [&'static str; 3],
+    labels: impl IntoIterator<Item = &'static str>,
     step: usize,
     cx: &mut Context<V>,
     on_step: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,

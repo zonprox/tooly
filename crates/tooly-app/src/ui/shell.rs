@@ -12,7 +12,7 @@ use crate::ui::command_palette::{build_command_index, filter_commands};
 use crate::ui::components::icon_sized;
 use crate::ui::pages::{
     admin::render_admin, apps::render_apps, backup::render_backup, care::render_care,
-    fix::render_fix,
+    fix::render_fix, tweak::render_tweak,
 };
 use crate::ui::popout_log::PopoutLogWindow;
 use crate::{
@@ -63,11 +63,11 @@ pub struct WorkbenchInputs {
     pub adapter_dns2: Entity<InputState>,
     pub adapter_mtu: Entity<InputState>,
 
-    // Apps & Outlook
+    // Apps, Tweak & Outlook
     pub pkg_search: Entity<InputState>,
+    pub bloat_app_search: Entity<InputState>,
     pub pst_dest_dir: Entity<InputState>,
     pub pst_filename: Entity<InputState>,
-    pub custom_debloat_url: Entity<InputState>,
 
     // Admin & Backup
     pub account_reset_password: Entity<InputState>,
@@ -109,6 +109,8 @@ impl WorkbenchInputs {
                     .default_value("1500")
             }),
             pkg_search: cx.new(|cx| InputState::new(window, cx).placeholder("Filter apps...")),
+            bloat_app_search: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Filter bloat apps...")),
             pst_dest_dir: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(DEFAULT_OUTLOOK_FOLDER)
@@ -118,9 +120,6 @@ impl WorkbenchInputs {
                 InputState::new(window, cx)
                     .placeholder(DEFAULT_PST_FILENAME)
                     .default_value(DEFAULT_PST_FILENAME)
-            }),
-            custom_debloat_url: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("https://raw.githubusercontent.com/...")
             }),
             account_reset_password: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -175,13 +174,14 @@ impl ToolyWorkbench {
         let inputs = WorkbenchInputs::new(window, cx);
         let focus_handle = cx.focus_handle();
 
-        let data = AppData {
+        let mut data = AppData {
             wu_blocked: services.system_health.is_windows_updates_blocked(),
             pnp_audit: Some(services.printers.audit_point_and_print_policy()),
             profile_map: Some(services.backup.get_user_profile_map(None)),
             office_inventory: Some(services.office_c2r.detect_installed_office()),
             ..Default::default()
         };
+        data.sync_tweak_env(services.tuning.scan_fast(""));
 
         let mut view = Self {
             services: Arc::clone(&services),
@@ -294,7 +294,7 @@ impl ToolyWorkbench {
     /// Runs parallel read-only endpoint inventory, smart diagnostic triage, and catalog version detection
     /// while streaming live step progress and active probe descriptions to the Care scanning view.
     pub fn run_startup_triage(&mut self, cx: &mut Context<Self>) {
-        const TOTAL_SCAN_STEPS: usize = 9;
+        const TOTAL_SCAN_STEPS: usize = 10;
         self.data.scan_in_progress = true;
         if !matches!(self.data.care_phase, CarePhase::Running { .. }) {
             self.data.care_phase = CarePhase::Scanning {
@@ -322,6 +322,7 @@ impl ToolyWorkbench {
             pnp_audit: Option<tooly_core::models::PointAndPrintPolicyAuditResult>,
             profile_map: Option<tooly_core::models::UserProfileMap>,
             office_inventory: tooly_core::models::OfficeC2rInventory,
+            tweak_env: tooly_core::models::TweakEnvironmentScan,
         }
 
         enum TriageStreamEvent {
@@ -391,15 +392,17 @@ impl ToolyWorkbench {
                 "App Updates",
                 "Local Accounts",
                 "Office C2R",
+                "Tweak & AppX",
             ]));
             let completed_ctr = Arc::new(std::sync::atomic::AtomicUsize::new(1));
 
             let _ = tx.send(TriageStreamEvent::Progress {
                 completed: 1,
                 total: TOTAL_SCAN_STEPS,
-                detail: "Scanning Print Spooler, Winget, Installed Apps (+3 more)...".into(),
+                detail: "Scanning Print Spooler, Winget, Installed Apps (+4 more)...".into(),
             });
 
+            let os_build_ref = telemetry.os_build.clone();
             let (
                 spooler_status,
                 winget_status,
@@ -407,6 +410,7 @@ impl ToolyWorkbench {
                 updates_res,
                 local_accounts,
                 office_inventory,
+                tweak_env_res,
             ) = tokio::join!(
                 track_probe(
                     "Print Spooler",
@@ -450,7 +454,15 @@ impl ToolyWorkbench {
                     Arc::clone(&completed_ctr),
                     tx.clone(),
                 ),
+                track_probe(
+                    "Tweak & AppX",
+                    svc.tuning.scan_full(&os_build_ref, &ct),
+                    Arc::clone(&active_probes),
+                    Arc::clone(&completed_ctr),
+                    tx.clone(),
+                ),
             );
+            let tweak_env = tweak_env_res.unwrap_or_else(|_| svc.tuning.scan_fast(&os_build_ref));
 
             let installed = installed_res.unwrap_or_default();
             let updates = updates_res.unwrap_or_default();
@@ -467,7 +479,7 @@ impl ToolyWorkbench {
                 .await;
 
             let _ = tx.send(TriageStreamEvent::Progress {
-                completed: 8,
+                completed: 9,
                 total: TOTAL_SCAN_STEPS,
                 detail: "Inspecting network adapters, printers, Outlook & storage caches...".into(),
             });
@@ -522,6 +534,7 @@ impl ToolyWorkbench {
                     pnp_audit,
                     profile_map,
                     office_inventory,
+                    tweak_env,
                 },
             )));
         });
@@ -568,6 +581,7 @@ impl ToolyWorkbench {
                             view.data.pnp_audit = payload.pnp_audit;
                             view.data.profile_map = payload.profile_map;
                             view.data.office_inventory = Some(payload.office_inventory);
+                            view.data.sync_tweak_env(payload.tweak_env);
                             view.data.scan_in_progress = false;
                             view.data.sync_care_selections();
                             view.data.prune_up_to_date_bundle_selections();
@@ -685,6 +699,39 @@ impl ToolyWorkbench {
         .detach();
     }
 
+    /// Runs a native Windows Save File dialog on a dedicated STA thread and invokes `on_picked`
+    /// back on the GPUI foreground thread when the user confirms a destination path.
+    pub fn pick_save_file_async(
+        &self,
+        filter_name: &'static str,
+        extensions: &'static [&'static str],
+        default_name: &'static str,
+        on_picked: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("tooly-save-dialog".into())
+            .spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .set_file_name(default_name)
+                    .add_filter(filter_name, extensions)
+                    .save_file();
+                let _ = tx.send(picked);
+            });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(path)) = rx.await {
+                let s = path.to_string_lossy().into_owned();
+                let _ = this.update_in(cx, |view, window, cx| {
+                    on_picked(view, s, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     fn open_popout_log_window(&mut self, cx: &mut Context<Self>) {
         let svc = Arc::clone(&self.services);
         let snapshot = self.data.logs.clone();
@@ -776,6 +823,7 @@ impl Render for ToolyWorkbench {
         let sheet_open = self.data.sheet != SheetKind::None;
         let palette_open = self.data.command_palette_open;
         let bounded_canvas = active_tab == GuidedTab::Apps
+            || (active_tab == GuidedTab::Tweak && self.data.tweak_topic.is_some())
             || (active_tab == GuidedTab::Fix
                 && self.data.fix_topic == Some(FixTopic::Printers)
                 && self.data.fix_detail == FixDetail::None);
@@ -804,14 +852,16 @@ impl Render for ToolyWorkbench {
             GuidedTab::Care => render_care(self, window, cx).into_any_element(),
             GuidedTab::Fix => render_fix(self, window, cx).into_any_element(),
             GuidedTab::Apps => render_apps(self, window, cx).into_any_element(),
+            GuidedTab::Tweak => render_tweak(self, window, cx).into_any_element(),
             GuidedTab::Backup => render_backup(self, window, cx).into_any_element(),
             GuidedTab::Admin => render_admin(self, window, cx).into_any_element(),
         };
 
-        let rail_items: [(GuidedTab, &'static str, Lucide, bool); 5] = [
+        let rail_items: [(GuidedTab, &'static str, Lucide, bool); 6] = [
             (GuidedTab::Care, "Care", Lucide::HeartPulse, has_findings),
             (GuidedTab::Fix, "Fix", Lucide::Stethoscope, false),
             (GuidedTab::Apps, "Apps", Lucide::Package, has_updates),
+            (GuidedTab::Tweak, "Tweak", Lucide::WandSparkles, false),
             (GuidedTab::Backup, "Backup", Lucide::HardDriveUpload, false),
             (GuidedTab::Admin, "Admin", Lucide::UserShield, false),
         ];
@@ -841,6 +891,10 @@ impl Render for ToolyWorkbench {
                     } else if this.data.fix_topic.is_some() {
                         this.data.fix_topic = None;
                     }
+                } else if this.data.active_tab == GuidedTab::Tweak
+                    && this.data.tweak_topic.is_some()
+                {
+                    this.data.tweak_topic = None;
                 } else if this.data.active_tab == GuidedTab::Admin
                     && this.data.admin_detail != crate::state::AdminDetail::None
                 {
@@ -965,14 +1019,14 @@ impl Render for ToolyWorkbench {
                         ),
                 ),
             )
-            // 2. Main Body: Slim 80px 5-Verb Icon Rail + Centered Visual Canvas
+            // 2. Main Body: Slim 80px 6-Verb Icon Rail + Centered Visual Canvas
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .child(
-                        // Left 80px 5-Verb Rail
+                        // Left 80px 6-Verb Rail
                         div()
                             .w(px(80.0))
                             .h_full()
@@ -1009,6 +1063,11 @@ impl Render for ToolyWorkbench {
                                         .items_center()
                                         .gap(px(4.0))
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if tab == GuidedTab::Tweak
+                                                && this.data.active_tab == GuidedTab::Tweak
+                                            {
+                                                this.data.tweak_topic = None;
+                                            }
                                             this.data.active_tab = tab;
                                             cx.notify();
                                         }))

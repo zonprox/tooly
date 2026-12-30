@@ -1,12 +1,26 @@
 # Rust / Cargo build outputs and profiling artifacts
 /target/
+/target-*/
 **/*.rs.bk
 *.pdb
 *.dSYM/
 *.profraw
 *.profdata
 *.lcov
-flamegraph.svg
+flamegraph*
+perf.data*
+
+# Windows native linker, resource, and C/C++ intermediates
+*.obj
+*.lib
+*.exp
+*.ilk
+*.res
+*.tlog
+*.vsidx
+*.ncb
+*.sdf
+*.opensdf
 
 # Packaging, installer, and binary distribution artifacts
 /dist/
@@ -44,9 +58,10 @@ proptest-regressions/
 tooly_manifest_verify_*.xml
 tooly_odt_*/
 Tooly_LiveTest_*/
+Tooly_LiveTweak*/
 MANIFEST_*.json
 
-# Runtime logs, registry snapshots, backups, and diagnostics
+# Runtime logs, registry snapshots, policy exports, backups, and diagnostics
 **/Logs/
 **/Backups/
 *.log
@@ -56,9 +71,16 @@ MANIFEST_*.json
 *.rej
 *.reg
 *.dmp
+*.hdmp
+*.mdmp
+*.evtx
+*.etl
 *.sha256
 CleanupManifest_*.json
 tooly_Backup_Manifest.json
+RegistryBackup_*.reg
+tooly_*_policies.reg
+live_*_policies.reg
 
 # Local environment overrides and exported credentials/certificates
 .env
@@ -76,6 +98,8 @@ tooly_Backup_Manifest.json
 .claude/
 .cursor/
 .gemini/
+.windsurf/
+.antigravity/
 *.suo
 *.user
 *.swp

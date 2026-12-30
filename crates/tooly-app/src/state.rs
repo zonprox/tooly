@@ -1,14 +1,17 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tooly_core::models::{
-    ActivityLogEntry, AppVersionState, BackupValidationResult, CatalogAppStatus, CertExportFormat,
-    CertStoreLocation, DiagnosticFinding, DomainReachabilityResult, FindingSeverity,
-    GdiAuditResult, LocalAccountItem, LogLevel, MapiDataFileInfo, NetworkAdapterInfo,
-    OfficeC2rInventory, OfficeCleanUninstallOptions, OfficeInstallConfig, OfficeProductFamily,
-    PointAndPrintPolicyAuditResult, PointAndPrintPreset, PrinterInfo, PrinterPortDiagnosticResult,
-    PrinterRemediationRole, SpoolerServiceStatus, StorageCleanupEstimate, TelemetrySnapshot,
-    UserProfileMap, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
+    ActivityLogEntry, AppVersionState, BackupValidationResult, BloatAppCategory, BloatServiceState,
+    BrowserDebloatPlan, BrowserDebloatReceipt, BrowserOptionId, BrowserSelection, CatalogAppStatus,
+    CertExportFormat, CertStoreLocation, DiagnosticFinding, DomainReachabilityResult,
+    FindingSeverity, GdiAuditResult, LocalAccountItem, LogLevel, MapiDataFileInfo,
+    NetworkAdapterInfo, OfficeC2rInventory, OfficeCleanUninstallOptions, OfficeInstallConfig,
+    OfficeProductFamily, PointAndPrintPolicyAuditResult, PointAndPrintPreset, PrinterInfo,
+    PrinterPortDiagnosticResult, PrinterRemediationRole, SpoolerServiceStatus,
+    StorageCleanupEstimate, SupportedBrowser, TelemetrySnapshot, TweakApplyState,
+    TweakEnvironmentScan, UserProfileMap, WindowsDebloatPlan, WindowsDebloatReceipt,
+    WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
 };
 
 pub const MAX_LOG_ENTRIES: usize = 5000;
@@ -20,8 +23,34 @@ pub enum GuidedTab {
     Care,
     Fix,
     Apps,
+    Tweak,
     Backup,
     Admin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TweakTopic {
+    Windows,
+    Browsers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TweakCategoryFilter {
+    All,
+    PrivacyAds,
+    AiSearch,
+    ExplorerTaskbar,
+    Performance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloatAppCategoryFilter {
+    All,
+    Microsoft,
+    Ai,
+    ThirdParty,
+    Xbox,
+    Oem,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,7 +200,7 @@ pub struct CommandEntry {
     pub action: ToolyAction,
 }
 
-/// Unified typed action bus powering Guided Care, 4 Fix Ladders, 5 Stepper Wizards,
+/// Unified typed action bus powering Guided Care, Fix Ladders, Tweak & App Wizards,
 /// Keyboard Command Palette (`Ctrl+K`), Slide-Over Sheets, and 1-Click Registry Rollbacks.
 #[derive(Debug, Clone)]
 pub enum ToolyAction {
@@ -180,6 +209,7 @@ pub enum ToolyAction {
     OpenFixTopic(FixTopic),
     OpenFixDetail(FixTopic, FixDetail),
     OpenAppsMode(AppsMode),
+    OpenTweakTopic(Option<TweakTopic>),
     OpenBackupMode(BackupMode),
     OpenAdminSection(AdminSection),
     OpenAdminDetail(AdminDetail),
@@ -332,14 +362,26 @@ pub enum ToolyAction {
         backup_dir: String,
     },
 
-    // Admin -> Defaults & Debloat
+    // Tweak -> Clean-Room Windows & Browser Debloat
+    ScanTweakEnvironment,
+    RunWindowsDebloatPlan(WindowsDebloatPlan),
+    RevertWindowsDebloat {
+        tweak_ids: Vec<String>,
+        service_ids: Vec<String>,
+        restart_explorer: bool,
+    },
+    RunBrowserDebloatPlan(BrowserDebloatPlan),
+    ClearBrowserPolicies(SupportedBrowser),
+    ExportBrowserPoliciesReg {
+        selection: BrowserSelection,
+        dest_path: String,
+    },
+    RestartExplorer,
+
+    // Admin -> Defaults
     SetDefaultBrowserChrome,
     SetDefaultPdfFoxit,
     ConfigureUblockPolicy,
-    RunDebloatSuite {
-        tool_name: String,
-        url: String,
-    },
 
     // Admin -> Accounts & Domain
     RefreshLocalAccounts,
@@ -496,8 +538,27 @@ pub struct AppData {
     pub mapi_stores: Vec<MapiDataFileInfo>,
     pub gdi_audits: Vec<GdiAuditResult>,
 
-    // Tuning State
-    pub tuning_custom_open: bool,
+    // Tweak & Debloat State
+    pub tweak_topic: Option<TweakTopic>,
+    pub win_debloat_step: usize,
+    pub browser_debloat_step: usize,
+    pub tweak_cat_filter: TweakCategoryFilter,
+    pub bloat_cat_filter: BloatAppCategoryFilter,
+    pub bloat_installed_only: bool,
+    pub tweak_env: TweakEnvironmentScan,
+    pub tweak_defaults_seeded: bool,
+    pub tweak_bloat_seeded: bool,
+    pub selected_tweak_ids: HashSet<String>,
+    pub selected_service_ids: HashSet<String>,
+    pub selected_bloat_ids: HashSet<String>,
+    pub bloat_all_users: bool,
+    pub tweak_restart_explorer: bool,
+    pub tweak_create_restore_point: bool,
+    pub enabled_browsers: HashSet<SupportedBrowser>,
+    pub selected_browser_options: HashMap<SupportedBrowser, HashSet<BrowserOptionId>>,
+    pub show_uninstalled_browsers: bool,
+    pub last_win_debloat_receipt: Option<WindowsDebloatReceipt>,
+    pub last_browser_debloat_receipt: Option<BrowserDebloatReceipt>,
 
     // Identity & Backup State
     pub local_accounts: Vec<LocalAccountItem>,
@@ -523,7 +584,7 @@ impl Default for AppData {
             active_tab: GuidedTab::Care,
             care_phase: CarePhase::Scanning {
                 completed: 0,
-                total: 9,
+                total: 10,
                 detail: "Initializing endpoint diagnostics...".into(),
             },
             care_selected_ids: HashSet::new(),
@@ -593,7 +654,26 @@ impl Default for AppData {
             office_advanced_open: false,
             mapi_stores: Vec::new(),
             gdi_audits: Vec::new(),
-            tuning_custom_open: false,
+            tweak_topic: None,
+            win_debloat_step: 0,
+            browser_debloat_step: 0,
+            tweak_cat_filter: TweakCategoryFilter::All,
+            bloat_cat_filter: BloatAppCategoryFilter::All,
+            bloat_installed_only: true,
+            tweak_env: TweakEnvironmentScan::default(),
+            tweak_defaults_seeded: false,
+            tweak_bloat_seeded: false,
+            selected_tweak_ids: HashSet::new(),
+            selected_service_ids: HashSet::new(),
+            selected_bloat_ids: HashSet::new(),
+            bloat_all_users: true,
+            tweak_restart_explorer: true,
+            tweak_create_restore_point: false,
+            enabled_browsers: HashSet::new(),
+            selected_browser_options: HashMap::new(),
+            show_uninstalled_browsers: false,
+            last_win_debloat_receipt: None,
+            last_browser_debloat_receipt: None,
             local_accounts: Vec::new(),
             new_account_is_admin: false,
             domain_reachability: None,
@@ -677,5 +757,172 @@ impl AppData {
                 self.selected_bundle_ids.remove(&status.app_id);
             }
         }
+    }
+
+    pub fn sync_tweak_env(&mut self, mut env: TweakEnvironmentScan) {
+        if !env.bloat_scanned && self.tweak_env.bloat_scanned {
+            env.bloat_apps = self.tweak_env.bloat_apps.clone();
+            env.bloat_scanned = true;
+        }
+        self.tweak_env = env;
+
+        let valid_tweaks: HashSet<&str> = self
+            .tweak_env
+            .tweaks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        self.selected_tweak_ids
+            .retain(|id| valid_tweaks.contains(id.as_str()));
+
+        let valid_services: HashSet<&str> = self
+            .tweak_env
+            .services
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        self.selected_service_ids
+            .retain(|id| valid_services.contains(id.as_str()));
+
+        let valid_bloat: HashSet<&str> = self
+            .tweak_env
+            .bloat_apps
+            .iter()
+            .map(|b| b.id.as_str())
+            .collect();
+        self.selected_bloat_ids
+            .retain(|id| valid_bloat.contains(id.as_str()));
+
+        if !self.tweak_defaults_seeded && !self.tweak_env.tweaks.is_empty() {
+            for tw in &self.tweak_env.tweaks {
+                if tw.default_recommended && tw.state != TweakApplyState::Applied {
+                    self.selected_tweak_ids.insert(tw.id.clone());
+                }
+            }
+            for sv in &self.tweak_env.services {
+                if sv.default_recommended && sv.state == BloatServiceState::Active {
+                    self.selected_service_ids.insert(sv.id.clone());
+                }
+            }
+            for b in &self.tweak_env.browsers {
+                if b.installed {
+                    self.enabled_browsers.insert(b.browser);
+                }
+                let entry = self.selected_browser_options.entry(b.browser).or_default();
+                if entry.is_empty() {
+                    for &opt in BrowserOptionId::ALL {
+                        entry.insert(opt);
+                    }
+                }
+            }
+            self.tweak_defaults_seeded = true;
+        }
+
+        if self.tweak_env.bloat_scanned && !self.tweak_bloat_seeded {
+            let mut detected_any = false;
+            for app in &self.tweak_env.bloat_apps {
+                if app.is_detected() {
+                    detected_any = true;
+                    if app.safe_recommended {
+                        self.selected_bloat_ids.insert(app.id.clone());
+                    }
+                }
+            }
+            self.bloat_installed_only = detected_any;
+            self.tweak_bloat_seeded = true;
+        }
+    }
+
+    pub fn select_recommended_tweaks(&mut self) {
+        self.selected_tweak_ids.clear();
+        for tw in &self.tweak_env.tweaks {
+            if tw.default_recommended {
+                self.selected_tweak_ids.insert(tw.id.clone());
+            }
+        }
+    }
+
+    pub fn select_recommended_services(&mut self) {
+        self.selected_service_ids.clear();
+        for sv in &self.tweak_env.services {
+            if sv.default_recommended {
+                self.selected_service_ids.insert(sv.id.clone());
+            }
+        }
+    }
+
+    pub fn select_recommended_bloat_apps(&mut self) {
+        self.selected_bloat_ids.clear();
+        let installed_only = self.bloat_installed_only;
+        for app in &self.tweak_env.bloat_apps {
+            if app.safe_recommended && (!installed_only || app.is_detected()) {
+                self.selected_bloat_ids.insert(app.id.clone());
+            }
+        }
+    }
+
+    pub fn select_bloat_preset(&mut self, category: BloatAppCategory) {
+        let installed_only = self.bloat_installed_only;
+        for app in &self.tweak_env.bloat_apps {
+            if app.category == category && (!installed_only || app.is_detected()) {
+                self.selected_bloat_ids.insert(app.id.clone());
+            }
+        }
+    }
+
+    pub fn build_windows_debloat_plan(&self) -> WindowsDebloatPlan {
+        let tweak_ids = self
+            .tweak_env
+            .tweaks
+            .iter()
+            .filter(|t| self.selected_tweak_ids.contains(&t.id))
+            .map(|t| t.id.clone())
+            .collect();
+        let service_ids = self
+            .tweak_env
+            .services
+            .iter()
+            .filter(|s| self.selected_service_ids.contains(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        let bloat_app_ids = self
+            .tweak_env
+            .bloat_apps
+            .iter()
+            .filter(|b| self.selected_bloat_ids.contains(&b.id))
+            .map(|b| b.id.clone())
+            .collect();
+        WindowsDebloatPlan {
+            tweak_ids,
+            service_ids,
+            bloat_app_ids,
+            bloat_all_users: self.bloat_all_users,
+            restart_explorer: self.tweak_restart_explorer,
+            create_restore_point: self.tweak_create_restore_point,
+        }
+    }
+
+    pub fn build_browser_selection(&self, browser: SupportedBrowser) -> BrowserSelection {
+        let selected_set = self.selected_browser_options.get(&browser);
+        let option_ids = BrowserOptionId::ALL
+            .iter()
+            .copied()
+            .filter(|opt| selected_set.is_some_and(|s| s.contains(opt)))
+            .collect();
+        BrowserSelection {
+            browser,
+            option_ids,
+            remove_obsolete: true,
+        }
+    }
+
+    pub fn build_browser_debloat_plan(&self) -> BrowserDebloatPlan {
+        let browsers = SupportedBrowser::ALL
+            .iter()
+            .copied()
+            .filter(|b| self.enabled_browsers.contains(b))
+            .map(|b| self.build_browser_selection(b))
+            .collect();
+        BrowserDebloatPlan { browsers }
     }
 }

@@ -18,11 +18,12 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tooly_core::domains::{BACKUP_MANIFEST_FILE_NAME, WingetCliParser};
 use tooly_core::models::{
-    AdapterDnsConfig, AdapterIpConfig, BackupValidationResult, CatalogAppStatus,
-    DomainReachabilityResult, GdiAuditResult, LocalAccountItem, MapiDataFileInfo,
+    AdapterDnsConfig, AdapterIpConfig, BackupValidationResult, BrowserDebloatReceipt,
+    CatalogAppStatus, DomainReachabilityResult, GdiAuditResult, LocalAccountItem, MapiDataFileInfo,
     NetworkAdapterInfo, OfficeC2rInventory, PointAndPrintPolicyAuditResult, PointAndPrintPreset,
     PrinterInfo, PrinterPortDiagnosticResult, SpoolerServiceStatus, StorageCleanupEstimate,
-    UserProfileMap, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
+    TweakEnvironmentScan, UserProfileMap, WindowsDebloatReceipt, WingetInstalledApp, WingetPackage,
+    WingetStatus, WingetUpdateItem,
 };
 use tooly_core::utilities::formatters::format_bytes;
 use zeroize::Zeroizing;
@@ -356,14 +357,68 @@ pub fn preflight_spec_for(action: &ToolyAction) -> Option<PreFlightSpec> {
             danger: false,
             action: action.clone(),
         }),
-        ToolyAction::RunDebloatSuite { tool_name, url } => Some(PreFlightSpec {
-            title: format!("Confirm Script ({tool_name})"),
+        ToolyAction::RunWindowsDebloatPlan(plan) => Some(PreFlightSpec {
+            title: "Confirm Windows Debloat".into(),
             summary: format!(
-                "Verifies HTTPS whitelist, runs '{url}' in isolated PowerShell, and deletes temp script on exit."
+                "{} tweak(s), {} service(s), {} AppX package(s). Writes UTF-16LE .reg snapshot before mutation.",
+                plan.tweak_ids.len(),
+                plan.service_ids.len(),
+                plan.bloat_app_ids.len()
+            ),
+            processes_to_close: if plan.restart_explorer {
+                vec!["explorer".into()]
+            } else {
+                Vec::new()
+            },
+            registry_backups: vec!["Targeted UTF-16LE .reg batch snapshot".into()],
+            reversible: plan.bloat_app_ids.is_empty(),
+            danger: false,
+            action: action.clone(),
+        }),
+        ToolyAction::RevertWindowsDebloat {
+            tweak_ids,
+            service_ids,
+            restart_explorer,
+        } => Some(PreFlightSpec {
+            title: "Confirm Revert Windows Tweaks".into(),
+            summary: format!(
+                "Restores default registry values for {} tweak(s) and {} service(s).",
+                tweak_ids.len(),
+                service_ids.len()
+            ),
+            processes_to_close: if *restart_explorer {
+                vec!["explorer".into()]
+            } else {
+                Vec::new()
+            },
+            registry_backups: vec!["Targeted UTF-16LE .reg batch snapshot".into()],
+            reversible: true,
+            danger: false,
+            action: action.clone(),
+        }),
+        ToolyAction::RunBrowserDebloatPlan(plan) => Some(PreFlightSpec {
+            title: format!("Confirm Browser Debloat ({})", plan.browsers.len()),
+            summary: "Writes HKLM managed policies for selected browsers. Preserves Sign-In, Sync, Cookies, Passwords, SmartScreen.".into(),
+            processes_to_close: Vec::new(),
+            registry_backups: plan
+                .browsers
+                .iter()
+                .map(|b| b.browser.policy_root().to_string())
+                .collect(),
+            reversible: true,
+            danger: false,
+            action: action.clone(),
+        }),
+        ToolyAction::ClearBrowserPolicies(browser) => Some(PreFlightSpec {
+            title: format!("Clear {} Policies", browser.short_name()),
+            summary: format!(
+                "Backs up and deletes {}. Reload {} afterwards.",
+                browser.policy_root(),
+                browser.reload_url()
             ),
             processes_to_close: Vec::new(),
-            registry_backups: Vec::new(),
-            reversible: false,
+            registry_backups: vec![browser.policy_root().to_string()],
+            reversible: true,
             danger: false,
             action: action.clone(),
         }),
@@ -567,6 +622,9 @@ struct ActionOutcome {
     domain_reachability: Option<DomainReachabilityResult>,
     profile_map: Option<UserProfileMap>,
     backup_validation: Option<BackupValidationResult>,
+    tweak_env: Option<TweakEnvironmentScan>,
+    win_debloat_receipt: Option<WindowsDebloatReceipt>,
+    browser_debloat_receipt: Option<BrowserDebloatReceipt>,
     applied_printer_codes: Vec<String>,
     close_pst_wizard: bool,
     close_admin_detail: bool,
@@ -643,6 +701,15 @@ pub fn execute_confirmed_action(
         ToolyAction::OpenAppsMode(mode) => {
             view.data.active_tab = GuidedTab::Apps;
             view.data.apps_mode = mode;
+            view.data.sheet = SheetKind::None;
+            cx.notify();
+            return;
+        }
+        ToolyAction::OpenTweakTopic(topic) => {
+            view.data.active_tab = GuidedTab::Tweak;
+            view.data.tweak_topic = topic;
+            view.data.win_debloat_step = 0;
+            view.data.browser_debloat_step = 0;
             view.data.sheet = SheetKind::None;
             cx.notify();
             return;
@@ -940,6 +1007,15 @@ fn apply_outcome_to_view(view: &mut ToolyWorkbench, outcome: &ActionOutcome) {
     }
     if let Some(ref v) = outcome.backup_validation {
         view.data.last_backup_validation = Some(v.clone());
+    }
+    if let Some(ref v) = outcome.tweak_env {
+        view.data.sync_tweak_env(v.clone());
+    }
+    if let Some(ref v) = outcome.win_debloat_receipt {
+        view.data.last_win_debloat_receipt = Some(v.clone());
+    }
+    if let Some(ref v) = outcome.browser_debloat_receipt {
+        view.data.last_browser_debloat_receipt = Some(v.clone());
     }
     for code in &outcome.applied_printer_codes {
         view.data.printer_applied_codes.insert(code.clone());
@@ -1960,7 +2036,97 @@ fn run_action_on_tokio(
                 Err(e) => ActionOutcome::done(false, e.to_string()),
             },
 
-            // ---- Admin -> Defaults & Debloat ----
+            // ---- Tweak -> Clean-Room Windows & Browser Debloat ----
+            ToolyAction::ScanTweakEnvironment => match svc.tuning.scan_full("", &ct).await {
+                Ok(env) => {
+                    let detected_apps = env.bloat_apps.iter().filter(|a| a.is_detected()).count();
+                    let msg = format!(
+                        "Scanned: {} tweaks, {} svcs, {detected_apps} bloat apps.",
+                        env.tweaks.len(),
+                        env.services.len(),
+                    );
+                    let mut out = ActionOutcome::done(true, msg);
+                    out.tweak_env = Some(env);
+                    out
+                }
+                Err(e) => ActionOutcome::done(false, e.to_string()),
+            },
+            ToolyAction::RunWindowsDebloatPlan(plan) => {
+                let removed_apps = !plan.bloat_app_ids.is_empty();
+                match svc.tuning.run_windows_debloat(&plan, "", &ct).await {
+                    Ok(receipt) => {
+                        let env = if removed_apps {
+                            svc.tuning
+                                .scan_full("", &ct)
+                                .await
+                                .unwrap_or_else(|_| svc.tuning.scan_fast(""))
+                        } else {
+                            svc.tuning.scan_fast("")
+                        };
+                        let mut out = ActionOutcome::done(receipt.success, receipt.summary.clone());
+                        out.tweak_env = Some(env);
+                        out.win_debloat_receipt = Some(receipt);
+                        out
+                    }
+                    Err(e) => ActionOutcome::done(false, e.to_string()),
+                }
+            }
+            ToolyAction::RevertWindowsDebloat {
+                tweak_ids,
+                service_ids,
+                restart_explorer,
+            } => match svc
+                .tuning
+                .revert_windows_debloat(&tweak_ids, &service_ids, restart_explorer, &ct)
+                .await
+            {
+                Ok(receipt) => {
+                    let mut out = ActionOutcome::done(receipt.success, receipt.summary.clone());
+                    out.tweak_env = Some(svc.tuning.scan_fast(""));
+                    out.win_debloat_receipt = Some(receipt);
+                    out
+                }
+                Err(e) => ActionOutcome::done(false, e.to_string()),
+            },
+            ToolyAction::RunBrowserDebloatPlan(plan) => {
+                let receipt = svc.tuning.run_browser_debloat(&plan);
+                let mut out = ActionOutcome::done(receipt.success, receipt.summary.clone());
+                out.tweak_env = Some(svc.tuning.scan_fast(""));
+                out.browser_debloat_receipt = Some(receipt);
+                out
+            }
+            ToolyAction::ClearBrowserPolicies(browser) => {
+                let res = svc.tuning.clear_browser_policies(browser);
+                let mut out = ActionOutcome::done(res.success, res.message);
+                out.tweak_env = Some(svc.tuning.scan_fast(""));
+                out
+            }
+            ToolyAction::ExportBrowserPoliciesReg {
+                selection,
+                dest_path,
+            } => match svc
+                .tuning
+                .export_browser_policies_reg(&selection, &dest_path)
+            {
+                Ok(count) => ActionOutcome::done(
+                    true,
+                    format!("Exported {count} policies to '{dest_path}'."),
+                ),
+                Err(e) => ActionOutcome::done(false, e.to_string()),
+            },
+            ToolyAction::RestartExplorer => {
+                let ok = svc.tuning.restart_explorer(&ct).await;
+                ActionOutcome::done(
+                    ok,
+                    if ok {
+                        "Explorer restarted."
+                    } else {
+                        "Failed restarting Explorer."
+                    },
+                )
+            }
+
+            // ---- Admin -> Defaults ----
             ToolyAction::SetDefaultBrowserChrome => {
                 let r = svc
                     .tuning
@@ -1977,16 +2143,10 @@ fn run_action_on_tokio(
             }
             ToolyAction::ConfigureUblockPolicy => {
                 let r = svc.tuning.configure_ublock_origin_lite_policy(&ct).await;
-                ActionOutcome::done(r.success, r.message)
+                let mut out = ActionOutcome::done(r.success, r.message);
+                out.tweak_env = Some(svc.tuning.scan_fast(""));
+                out
             }
-            ToolyAction::RunDebloatSuite { tool_name, url } => match svc
-                .tuning
-                .execute_debloat_script(&tool_name, &url, &ct)
-                .await
-            {
-                Ok(r) => ActionOutcome::done(r.execution_success, r.message),
-                Err(e) => ActionOutcome::done(false, e.to_string()),
-            },
 
             // ---- Admin -> Accounts & Domain ----
             ToolyAction::RefreshLocalAccounts => {
@@ -2249,6 +2409,7 @@ fn run_action_on_tokio(
                         );
                         out.wu_blocked = Some(svc.system_health.is_windows_updates_blocked());
                         out.pnp_audit = Some(svc.printers.audit_point_and_print_policy());
+                        out.tweak_env = Some(svc.tuning.scan_fast(""));
                         out.refresh_triage = true;
                         out
                     }
@@ -2436,10 +2597,18 @@ fn action_display_name(action: &ToolyAction) -> String {
         ToolyAction::RunNewDefaultPstPipeline { .. } => "New Default PST".into(),
         ToolyAction::RelocateMapiStore { .. } => "Relocate Store".into(),
         ToolyAction::BackupMapiStore { .. } => "Backup Store".into(),
+        ToolyAction::ScanTweakEnvironment => "Scan Tweak Environment".into(),
+        ToolyAction::RunWindowsDebloatPlan(_) => "Windows Debloat".into(),
+        ToolyAction::RevertWindowsDebloat { .. } => "Revert Windows Tweaks".into(),
+        ToolyAction::RunBrowserDebloatPlan(_) => "Browser Debloat".into(),
+        ToolyAction::ClearBrowserPolicies(b) => format!("Clear {} Policies", b.short_name()),
+        ToolyAction::ExportBrowserPoliciesReg { selection, .. } => {
+            format!("Export {} .reg", selection.browser.short_name())
+        }
+        ToolyAction::RestartExplorer => "Restart Explorer".into(),
         ToolyAction::SetDefaultBrowserChrome => "Chrome Default".into(),
         ToolyAction::SetDefaultPdfFoxit => "Foxit Default".into(),
         ToolyAction::ConfigureUblockPolicy => "uBlock Policy".into(),
-        ToolyAction::RunDebloatSuite { tool_name, .. } => format!("Run {tool_name}"),
         ToolyAction::RefreshLocalAccounts => "Refresh Accounts".into(),
         ToolyAction::EnableBuiltInAdmin => "Enable Admin (-500)".into(),
         ToolyAction::CreateLocalAccount { username, .. } => format!("Create '{username}'"),
