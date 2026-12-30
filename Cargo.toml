@@ -22,9 +22,9 @@ all = "deny"
 
 [workspace.dependencies]
 # Core & Async
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "process", "fs", "io-util", "time", "sync", "net", "macros"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "process", "fs", "io-util", "time", "sync", "net", "macros"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 chrono = { version = "0.4.46", features = ["serde"] }
@@ -69,13 +69,13 @@ windows = { version = "0.101.0", features = [
 ] }
 wmi = "0.18.4"
 sysinfo = "0.40.5"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "stream"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "stream"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 walkdir = "3.1.1"
 encoding_rs = "0.8.44"
 
 # Native GPU UI
-gpui-kit = "1.1.0"
+gpui-kit = "1.2.0"
 rfd = "0.18.0"
 winresource = "0.1.34"
 
