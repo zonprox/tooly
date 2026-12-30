@@ -4,7 +4,8 @@ use tokio::runtime::Runtime;
 use tooly_core::diagnostics::DiagnosticsEngine;
 use tooly_core::domains::{
     BackupService, IdentityService, NetworkOrchestrator, OfficeC2rService, OfficeService,
-    OutlookService, PackageService, PrinterService, SystemHealthService, TuningService,
+    OutlookService, PackageService, PrinterService, SelfUpdateService, SystemHealthService,
+    TuningService,
 };
 use tooly_core::safety::{AtomicRegistryService, ElevationGuard, ProcessLockGuard, ResourceGuard};
 use tooly_core::traits::{
@@ -41,6 +42,7 @@ pub struct AppServices {
     pub identity: Arc<IdentityService>,
     pub backup: Arc<BackupService>,
     pub diagnostics: Arc<DiagnosticsEngine>,
+    pub updater: Arc<SelfUpdateService>,
 }
 
 impl AppServices {
@@ -206,6 +208,14 @@ impl AppServices {
             identity.clone(),
         ));
 
+        let updater = Arc::new(SelfUpdateService::new(
+            network,
+            fs.clone(),
+            runner,
+            resource_guard,
+            Some(logger.clone()),
+        ));
+
         Arc::new(Self {
             rt,
             logger,
@@ -226,6 +236,7 @@ impl AppServices {
             identity,
             backup,
             diagnostics,
+            updater,
         })
     }
 }

@@ -3,13 +3,14 @@ use crate::executor::{execute_confirmed_action, open_preflight_dialog, preflight
 use crate::services::AppServices;
 use crate::state::{
     AppData, CarePhase, DEFAULT_OUTLOOK_FOLDER, DEFAULT_PST_FILENAME, FixDetail, FixTopic,
-    GuidedTab, PstWizardAction, SheetKind, ToolyAction,
+    GuidedTab, PstWizardAction, SheetKind, ToolyAction, UpdateUiState,
 };
 use crate::theme::{
-    color_primary, color_success, color_warning, log_level_colors, pill, status_dot, subtle_chip,
+    color_danger, color_primary, color_success, color_warning, log_level_colors, pill, status_dot,
+    subtle_chip, surface, tint_bg, tint_border,
 };
 use crate::ui::command_palette::{build_command_index, filter_commands};
-use crate::ui::components::icon_sized;
+use crate::ui::components::{MedallionSize, icon_sized, medallion};
 use crate::ui::pages::{
     admin::render_admin, apps::render_apps, backup::render_backup, care::render_care,
     fix::render_fix, tweak::render_tweak,
@@ -21,10 +22,14 @@ use crate::{
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+};
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
@@ -34,8 +39,9 @@ use gpui_kit::{
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tooly_core::models::LogLevel;
+use tooly_core::models::{DEFAULT_AUTO_CHECK_INTERVAL_SECS, LogLevel};
 use tooly_core::traits::ElevationService as _;
+use tooly_core::utilities::formatters::format_bytes;
 
 /// Off-thread native Windows file/folder dialog mode.
 pub enum PathPickerKind {
@@ -170,7 +176,12 @@ pub struct ToolyWorkbench {
 }
 
 impl ToolyWorkbench {
-    pub fn new(services: Arc<AppServices>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        services: Arc<AppServices>,
+        updated_relaunch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let inputs = WorkbenchInputs::new(window, cx);
         let focus_handle = cx.focus_handle();
 
@@ -179,6 +190,7 @@ impl ToolyWorkbench {
             pnp_audit: Some(services.printers.audit_point_and_print_policy()),
             profile_map: Some(services.backup.get_user_profile_map(None)),
             office_inventory: Some(services.office_c2r.detect_installed_office()),
+            update_settings: services.updater.load_settings(),
             ..Default::default()
         };
         data.sync_tweak_env(services.tuning.scan_fast(""));
@@ -190,9 +202,17 @@ impl ToolyWorkbench {
             focus_handle,
         };
 
+        if updated_relaunch {
+            let ver = services.updater.current_version().to_string();
+            let msg = format!("Updated Tooly to v{ver}.");
+            services.logger.success("Updater", &msg);
+            window.push_notification(Notification::success(msg), cx);
+        }
+
         view.start_log_subscription(cx);
         view.start_telemetry_loop(cx);
         view.run_startup_triage(cx);
+        view.start_auto_update_loop(window, cx);
 
         view
     }
@@ -631,6 +651,153 @@ impl ToolyWorkbench {
         .detach();
     }
 
+    /// Runs a non-blocking GitHub Release check and optionally triggers automatic self-update.
+    pub fn trigger_update_check(
+        &mut self,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.update_check_in_progress
+            || matches!(self.data.update_state, UpdateUiState::Updating)
+        {
+            return;
+        }
+        self.data.update_check_in_progress = true;
+        self.data.update_state = UpdateUiState::Checking;
+        if manual {
+            self.data.auto_update_attempted = false;
+        }
+        cx.notify();
+
+        let services = Arc::clone(&self.services);
+        let rt = services.rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let ct = CancellationToken::new();
+            let res = services.updater.check_for_updates(&ct).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.data.update_check_in_progress = false;
+                match result {
+                    Ok(Ok(check)) => {
+                        let available = check.update_available;
+                        let summary = check.summary.clone();
+                        let new_ver = check.release.as_ref().map(|r| r.version.clone());
+                        view.data.last_update_check = Some(check);
+                        view.data.update_state = if available {
+                            UpdateUiState::Available
+                        } else {
+                            UpdateUiState::UpToDate
+                        };
+
+                        if available {
+                            let auto_enabled = view.data.update_settings.auto_update
+                                && !view.services.updater.is_env_auto_update_disabled();
+                            if auto_enabled && !view.data.auto_update_attempted {
+                                if !view.data.is_busy() {
+                                    view.data.auto_update_attempted = true;
+                                    view.data.pending_auto_update = false;
+                                    view.services.logger.info(
+                                        "Updater",
+                                        format!("Auto-update starting: {summary}"),
+                                    );
+                                    view.execute_confirmed(
+                                        ToolyAction::InstallAppUpdate,
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                view.data.pending_auto_update = true;
+                                view.services.logger.info(
+                                    "Updater",
+                                    format!(
+                                        "Auto-update queued until active operation completes: {summary}"
+                                    ),
+                                );
+                            } else if manual {
+                                window.push_notification(Notification::info(summary), cx);
+                            } else if new_ver.as_deref()
+                                != view.data.notified_update_version.as_deref()
+                            {
+                                view.data.notified_update_version = new_ver;
+                                window.push_notification(
+                                    Notification::info(format!(
+                                        "{summary}. Open Updates to install."
+                                    )),
+                                    cx,
+                                );
+                            }
+                        } else if manual {
+                            window.push_notification(Notification::success(summary), cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        view.data.update_state = UpdateUiState::Error(msg.clone());
+                        if manual {
+                            view.services
+                                .logger
+                                .warn("Updater", format!("Update check failed: {msg}"));
+                            window.push_notification(
+                                Notification::warning(format!("Update check failed: {msg}")),
+                                cx,
+                            );
+                        } else {
+                            view.services.logger.info(
+                                "Updater",
+                                format!("Background update check unavailable: {msg}"),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        view.data.update_state =
+                            UpdateUiState::Error("Update check interrupted.".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_auto_update_loop(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let rt = self.services.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut delay = Duration::from_secs(2);
+            loop {
+                let (tx_wait, rx_wait) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = tx_wait.send(());
+                });
+                if rx_wait.await.is_err() {
+                    break;
+                }
+                delay = Duration::from_secs(DEFAULT_AUTO_CHECK_INTERVAL_SECS);
+
+                let keep = this
+                    .update_in(cx, |view, window, cx| {
+                        if view.data.update_settings.auto_check_updates
+                            && !view.services.updater.is_env_auto_update_disabled()
+                        {
+                            view.trigger_update_check(false, window, cx);
+                        }
+                    })
+                    .is_ok();
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn start_telemetry_loop(&self, cx: &mut Context<Self>) {
         let services = Arc::clone(&self.services);
         let rt = services.rt.clone();
@@ -959,6 +1126,86 @@ impl Render for ToolyWorkbench {
                                 .on_any_mouse_down(|_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .child({
+                                    let cur_ver = self.services.updater.current_version();
+                                    let avail_ver = self
+                                        .data
+                                        .last_update_check
+                                        .as_ref()
+                                        .filter(|c| c.update_available)
+                                        .and_then(|c| c.release.as_ref())
+                                        .map(|r| r.version.clone());
+                                    let (upd_bg, upd_border, upd_fg, upd_icon, upd_label) =
+                                        match &self.data.update_state {
+                                            UpdateUiState::Available => {
+                                                let c = color_primary(cx);
+                                                (
+                                                    tint_bg(c, cx),
+                                                    tint_border(c, cx),
+                                                    c,
+                                                    Some(Lucide::Download),
+                                                    format!(
+                                                        "v{}",
+                                                        avail_ver.as_deref().unwrap_or("New")
+                                                    ),
+                                                )
+                                            }
+                                            UpdateUiState::Updating => {
+                                                let c = color_warning(cx);
+                                                (
+                                                    tint_bg(c, cx),
+                                                    tint_border(c, cx),
+                                                    c,
+                                                    Some(Lucide::Download),
+                                                    "Updating".to_string(),
+                                                )
+                                            }
+                                            UpdateUiState::Checking => (
+                                                t.secondary.opacity(0.72),
+                                                t.border,
+                                                t.muted_foreground,
+                                                Some(Lucide::RefreshCw),
+                                                "Checking".to_string(),
+                                            ),
+                                            _ => (
+                                                t.secondary.opacity(0.72),
+                                                t.border,
+                                                t.muted_foreground,
+                                                None,
+                                                format!("v{cur_ver}"),
+                                            ),
+                                        };
+                                    div()
+                                        .id("tb-updates")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(upd_bg)
+                                        .border_1()
+                                        .border_color(upd_border)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_xs()
+                                        .text_color(upd_fg)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.data.sheet =
+                                                if this.data.sheet == SheetKind::Updates {
+                                                    SheetKind::None
+                                                } else {
+                                                    SheetKind::Updates
+                                                };
+                                            cx.notify();
+                                        }))
+                                        .children(upd_icon.map(|ico| icon_sized(ico, 11.0, upd_fg)))
+                                        .child(
+                                            div()
+                                                .font_family(t.mono_font_family.clone())
+                                                .child(upd_label),
+                                        )
+                                })
                                 .child(
                                     div()
                                         .id("tb-quick-search")
@@ -1239,8 +1486,8 @@ impl Render for ToolyWorkbench {
                             })),
                     ),
             )
-            // 3. Slide-Over Right Sheet (Specs / Activity Log / Registry Rollbacks)
-            .children(sheet_open.then(|| self.render_sheet(&rollbacks, cx)))
+            // 3. Slide-Over Right Sheet (Specs / Updates / Activity Log / Registry Rollbacks)
+            .children(sheet_open.then(|| self.render_sheet(&rollbacks, window, cx)))
             // 4. Floating Keyboard-Navigable Ctrl+K Command Palette
             .children(palette_open.then(|| self.render_command_palette(cx)))
     }
@@ -1250,6 +1497,7 @@ impl ToolyWorkbench {
     fn render_sheet(
         &self,
         rollbacks: &[tooly_core::models::RollbackRecord],
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = cx.theme().clone();
@@ -1290,7 +1538,17 @@ impl ToolyWorkbench {
                             .items_center()
                             .justify_between()
                             .child(if kind == SheetKind::Specs {
-                                div().text_xs().font_semibold().child("Specs").into_any_element()
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child("Specs")
+                                    .into_any_element()
+                            } else if kind == SheetKind::Updates {
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child("Updates")
+                                    .into_any_element()
                             } else {
                                 div()
                                     .flex()
@@ -1353,6 +1611,9 @@ impl ToolyWorkbench {
                     )
                     .child(match kind {
                         SheetKind::Specs => self.render_specs_sheet(cx).into_any_element(),
+                        SheetKind::Updates => {
+                            self.render_updates_sheet(busy, cx).into_any_element()
+                        }
                         SheetKind::Activity => self.render_log_sheet(cx).into_any_element(),
                         SheetKind::Rollbacks => {
                             self.render_rollbacks_sheet(rollbacks, busy, cx).into_any_element()
@@ -1365,7 +1626,9 @@ impl ToolyWorkbench {
     fn render_specs_sheet(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
         let snap = &self.data.telemetry;
+        let tooly_ver = format!("v{}", self.services.updater.current_version());
         let rows = [
+            ("Tooly", tooly_ver.as_str()),
             ("Host", snap.computer_name.as_deref().unwrap_or("N/A")),
             ("OS", snap.os_description.as_str()),
             ("Build", snap.os_build.as_str()),
@@ -1419,6 +1682,308 @@ impl ToolyWorkbench {
                             .truncate()
                             .child(v.to_string()),
                     )
+            }))
+    }
+
+    fn render_updates_sheet(&self, busy: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let cur_ver = self.services.updater.current_version().to_string();
+        let settings = self.data.update_settings.clone();
+        let last_check = self.data.last_update_check.clone();
+        let checking = self.data.update_check_in_progress
+            || matches!(self.data.update_state, UpdateUiState::Checking);
+        let updating = matches!(self.data.update_state, UpdateUiState::Updating);
+        let has_update = last_check.as_ref().is_some_and(|c| c.update_available);
+        let env_disabled = self.services.updater.is_env_auto_update_disabled();
+
+        let (status_label, status_col, header_icon) = match &self.data.update_state {
+            UpdateUiState::UpToDate => ("Up to date", color_success(cx), Lucide::CloudCheck),
+            UpdateUiState::Available => ("Update ready", color_primary(cx), Lucide::Download),
+            UpdateUiState::Checking => ("Checking", color_primary(cx), Lucide::RefreshCw),
+            UpdateUiState::Updating => ("Updating", color_warning(cx), Lucide::Download),
+            UpdateUiState::Error(_) => ("Error", color_danger(cx), Lucide::ShieldAlert),
+            UpdateUiState::Idle => ("Idle", t.muted_foreground, Lucide::CloudCheck),
+        };
+
+        let mode_label = if env_disabled {
+            "Env Paused"
+        } else if settings.auto_check_updates && settings.auto_update {
+            "Full Auto"
+        } else if settings.auto_check_updates {
+            "Auto-Check"
+        } else {
+            "Manual"
+        };
+
+        let checked_label = last_check
+            .as_ref()
+            .map(|c| {
+                c.checked_at
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "-".to_string());
+
+        let error_text = match &self.data.update_state {
+            UpdateUiState::Error(msg) => Some(msg.clone()),
+            _ => None,
+        };
+
+        let release_opt = last_check.as_ref().and_then(|c| c.release.clone());
+        let version_line = match release_opt.as_ref().filter(|_| has_update) {
+            Some(rel) => format!("v{cur_ver} -> v{}", rel.version),
+            None => format!("v{cur_ver}"),
+        };
+
+        div()
+            .id("sheet-updates-scroll")
+            .flex_1()
+            .overflow_y_scrollbar()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            // 1. Version & Action Card
+            .child(
+                surface(cx)
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(medallion(
+                                        header_icon,
+                                        status_col,
+                                        MedallionSize::Sm,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .font_family(t.mono_font_family.clone())
+                                                    .child(version_line),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.muted_foreground)
+                                                    .font_family(t.mono_font_family.clone())
+                                                    .child(format!("Checked {checked_label}")),
+                                            ),
+                                    ),
+                            )
+                            .child(pill(status_label, tint_bg(status_col, cx), status_col)),
+                    )
+                    .children(error_text.map(|msg| {
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(tint_bg(color_danger(cx), cx))
+                            .text_xs()
+                            .text_color(color_danger(cx))
+                            .child(msg)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new("upd-check-now")
+                                    .xsmall()
+                                    .secondary()
+                                    .disabled(checking || updating)
+                                    .icon(Lucide::RefreshCw)
+                                    .label("Check")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.dispatch_action(
+                                            ToolyAction::CheckForAppUpdate { manual: true },
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .children(has_update.then(|| {
+                                Button::new("upd-install-now")
+                                    .xsmall()
+                                    .primary()
+                                    .disabled(busy || checking || updating)
+                                    .icon(Lucide::Download)
+                                    .label("Update Now")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.dispatch_action(ToolyAction::InstallAppUpdate, w, cx);
+                                    }))
+                            })),
+                    ),
+            )
+            // 2. Auto-Check & Auto-Update Controls
+            .child(
+                surface(cx)
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().font_semibold().child("Automation"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(subtle_chip(mode_label, cx))
+                                    .child(subtle_chip("Portable", cx)),
+                            ),
+                    )
+                    .child(
+                        Switch::new("upd-switch-auto-check")
+                            .small()
+                            .checked(settings.auto_check_updates)
+                            .label("Auto-check updates")
+                            .on_change(cx.listener(|this, checked, window, cx| {
+                                let mut next = this.data.update_settings.clone();
+                                next.auto_check_updates = *checked;
+                                let saved = this
+                                    .services
+                                    .updater
+                                    .save_settings(&next)
+                                    .unwrap_or_else(|_| next.normalized());
+                                let should_check = saved.auto_check_updates
+                                    && this.data.last_update_check.is_none();
+                                this.data.update_settings = saved;
+                                if should_check {
+                                    this.trigger_update_check(false, window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Switch::new("upd-switch-auto-update")
+                            .small()
+                            .checked(settings.auto_update)
+                            .label("Auto-update")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                let mut next = this.data.update_settings.clone();
+                                next.auto_update = *checked;
+                                if *checked {
+                                    next.auto_check_updates = true;
+                                }
+                                let saved = this
+                                    .services
+                                    .updater
+                                    .save_settings(&next)
+                                    .unwrap_or_else(|_| next.normalized());
+                                this.data.update_settings = saved;
+                                this.data.auto_update_attempted = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // 3. Verified Release Metadata Card
+            .children(release_opt.map(|rel| {
+                let ok_col = color_success(cx);
+                let notes_preview: String = rel
+                    .release_notes
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                surface(cx)
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        div().text_xs().font_semibold().truncate().child(rel.title),
+                                    )
+                                    .child(subtle_chip(rel.tag_name, cx)),
+                            )
+                            .children((!rel.html_url.is_empty()).then(|| {
+                                Button::new("upd-open-gh")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Lucide::ExternalLink)
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.dispatch_action(
+                                            ToolyAction::OpenUpdateReleasePage,
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family(t.mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .truncate()
+                                    .child(rel.asset_name),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .children((rel.asset_size_bytes > 0).then(|| {
+                                        subtle_chip(format_bytes(rel.asset_size_bytes), cx)
+                                    }))
+                                    .child(pill("SHA-256", tint_bg(ok_col, cx), ok_col)),
+                            ),
+                    )
+                    .children((!notes_preview.is_empty()).then(|| {
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(t.background.opacity(0.45))
+                            .border_1()
+                            .border_color(t.border)
+                            .font_family(t.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(notes_preview)
+                    }))
             }))
     }
 

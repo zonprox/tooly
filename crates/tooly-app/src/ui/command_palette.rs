@@ -180,6 +180,20 @@ pub fn build_command_index(data: &AppData, services: &AppServices) -> Vec<Comman
             "specs hardware cpu ram disk info",
             ToolyAction::OpenSheet(SheetKind::Specs),
         ),
+        cmd(
+            "Updates & Auto-Update",
+            "Version status, auto-check, and automatic self-update settings",
+            "Sheet",
+            "update auto check version release github upgrade self update",
+            ToolyAction::OpenSheet(SheetKind::Updates),
+        ),
+        cmd(
+            "Check for Tooly Updates",
+            "Query GitHub Releases for a newer portable version",
+            "Updater",
+            "check update latest version release tooly",
+            ToolyAction::CheckForAppUpdate { manual: true },
+        ),
         // Direct Actions: Windows
         cmd(
             "DISM + SFC Repair",
@@ -416,6 +430,22 @@ pub fn build_command_index(data: &AppData, services: &AppServices) -> Vec<Comman
             ToolyAction::PlaybookQuickSupportBackup,
         ),
     ];
+
+    // Available Tooly self-update shortcut
+    if let Some(rel) = data
+        .last_update_check
+        .as_ref()
+        .filter(|c| c.update_available)
+        .and_then(|c| c.release.as_ref())
+    {
+        cmds.push(cmd(
+            &format!("Install Tooly v{}", rel.version),
+            &format!("SHA-256 verified update ({})", rel.asset_name),
+            "Updater",
+            &format!("update install upgrade tooly {} release", rel.version),
+            ToolyAction::InstallAppUpdate,
+        ));
+    }
 
     // All role-tagged printer fixes (Server / Client / Both)
     for entry in all_printer_role_fixes() {

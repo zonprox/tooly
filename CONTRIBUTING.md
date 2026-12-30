@@ -14,7 +14,7 @@ Thank you for contributing to Tooly. Please review [AGENTS.md](AGENTS.md) for th
    - Workspace enforces `warnings = "deny"`, `clippy::all = "deny"`, and `unsafe_op_in_unsafe_fn = "deny"`.
    - Do not add `#[allow(dead_code)]` in `tooly-core`, `tooly-win`, or `tooly-app` (blocked by `static_analysis.rs`).
 2. **Strictly 7-Bit ASCII & English Artifacts**:
-   - All `.rs`, `.toml`, `.md`, `.yml`, `.yaml`, `.ps1`, `.iss`, and `.manifest` files must be 100% English and strictly 7-bit ASCII without UTF-8 BOMs.
+   - All `.rs`, `.toml`, `.md`, `.yml`, `.yaml`, `.ps1`, and `.manifest` files must be 100% English and strictly 7-bit ASCII without UTF-8 BOMs.
 3. **Safety Boundaries**:
    - Keep `tooly-core` free of `unsafe` Win32 calls; implement OS primitives in `tooly-win` behind traits and RAII guards.
    - Wrap all registry mutations in `AtomicRegistryService` (`RegistryBackupTarget::Values` for shared keys and `Services\*`).

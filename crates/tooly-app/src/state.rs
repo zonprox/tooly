@@ -10,8 +10,8 @@ use tooly_core::models::{
     OfficeProductFamily, PointAndPrintPolicyAuditResult, PointAndPrintPreset, PrinterInfo,
     PrinterPortDiagnosticResult, PrinterRemediationRole, SpoolerServiceStatus,
     StorageCleanupEstimate, SupportedBrowser, TelemetrySnapshot, TweakApplyState,
-    TweakEnvironmentScan, UserProfileMap, WindowsDebloatPlan, WindowsDebloatReceipt,
-    WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
+    TweakEnvironmentScan, UpdateCheckResult, UpdateSettings, UserProfileMap, WindowsDebloatPlan,
+    WindowsDebloatReceipt, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
 };
 
 pub const MAX_LOG_ENTRIES: usize = 5000;
@@ -172,6 +172,17 @@ pub enum SheetKind {
     Activity,
     Rollbacks,
     Specs,
+    Updates,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Updating,
+    Error(String),
 }
 
 pub struct ActiveOperation {
@@ -441,6 +452,13 @@ pub enum ToolyAction {
 
     // Safety -> Registry Rollback
     RollbackRegistryRecord(String),
+
+    // Self-Updater
+    CheckForAppUpdate {
+        manual: bool,
+    },
+    InstallAppUpdate,
+    OpenUpdateReleasePage,
 }
 
 /// Pure data snapshot backing the Visual-First Guided Care GPUI workbench.
@@ -572,6 +590,15 @@ pub struct AppData {
     pub backup_mirror: bool,
     pub backup_manifest: bool,
     pub last_backup_validation: Option<BackupValidationResult>,
+
+    // Self-Updater State
+    pub update_settings: UpdateSettings,
+    pub update_state: UpdateUiState,
+    pub last_update_check: Option<UpdateCheckResult>,
+    pub update_check_in_progress: bool,
+    pub pending_auto_update: bool,
+    pub auto_update_attempted: bool,
+    pub notified_update_version: Option<String>,
 }
 
 impl Default for AppData {
@@ -685,6 +712,13 @@ impl Default for AppData {
             backup_mirror: false,
             backup_manifest: true,
             last_backup_validation: None,
+            update_settings: UpdateSettings::default(),
+            update_state: UpdateUiState::Idle,
+            last_update_check: None,
+            update_check_in_progress: false,
+            pending_auto_update: false,
+            auto_update_attempted: false,
+            notified_update_version: None,
         }
     }
 }

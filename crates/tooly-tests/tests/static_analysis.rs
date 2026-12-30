@@ -27,7 +27,7 @@ fn walk_source_files(root: &Path, out: &mut Vec<PathBuf>) {
             let low = ext.to_ascii_lowercase();
             if matches!(
                 low.as_str(),
-                "rs" | "toml" | "md" | "manifest" | "ps1" | "sh" | "yml" | "yaml" | "iss"
+                "rs" | "toml" | "md" | "manifest" | "ps1" | "sh" | "yml" | "yaml"
             ) {
                 out.push(path);
             }
@@ -92,6 +92,10 @@ fn zero_legacy_csharp_or_itoolkit_residue_in_codebase() {
     }
 
     assert!(!root.join("IToolkit.sln").exists());
+    assert!(
+        !root.join("installer").join("tooly.iss").exists(),
+        "Legacy Inno Setup installer must stay removed in favor of portable auto-update"
+    );
 }
 
 #[test]

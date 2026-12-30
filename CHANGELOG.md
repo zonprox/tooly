@@ -9,6 +9,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [0.2.0] - 2026-12-30
 
 ### Added
+- **Built-In Portable Self-Updater (`SelfUpdateService`)**:
+  - Automatic background update checks on startup and every 6 hours against official GitHub Releases (`zonprox/tooly`), with strictly validated HTTPS GitHub hosts and SemVer comparison.
+  - Optional automatic self-update mode (`Auto-check updates` and `Auto-update` toggles persisted in `%LOCALAPPDATA%\Tooly\updater.json`, suppressible via `TOOLY_DISABLE_AUTO_UPDATE=1`) that defers cleanly while operations are active.
+  - Mandatory `1.2x` disk headroom validation, SHA-256 checksum verification via `SHA256SUMS.txt` (or GitHub release asset digest), PE header validation, RAII `%TEMP%` staging cleanup, atomic in-place Windows executable swap with rollback on failure, automatic elevated relaunch (`--tooly-post-update`), and background startup cleanup of stale `.old`/`.new` artifacts.
+  - TitleBar version/update status pill, slide-over `Updates` sheet, and `Ctrl+K` Command Palette actions (`Updates & Auto-Update`, `Check for Tooly Updates`, `Install Tooly vX.Y.Z`).
 - **Clean-Room `Tweak` Tab (6-Verb Workbench)**:
   - **Tweak Hub**: Live OS build detection (`Win10`/`Win11`), `Scan` trigger, and two live-widget cards (**Windows** and **Browsers**) synced with Tooly's visual-first layout.
   - **Windows Debloat 4-Step Guided Wizard (`Tweaks` -> `Bloat Apps` -> `Services` -> `Start`)**:
@@ -27,9 +32,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 - Upgraded startup endpoint triage scanner from 9 to 10 steps with integrated live `Tweak & AppX` discovery.
 - Hardened `scan_bloat_apps` PowerShell probe with `try/catch` fallback for clean non-elevated execution.
-- Expanded `live_windows_sandbox` with an automated self-reverting live Windows Tweak verification test (`live_windows_tweak_scan_apply_rollback_and_zero_residue`).
+- Expanded `live_windows_sandbox` with automated self-reverting live Windows Tweak and self-updater verification tests (`live_windows_tweak_scan_apply_rollback_and_zero_residue`, `live_windows_self_updater_atomic_swap_and_zero_residue`).
 
 ### Removed
+- Removed the unnecessary Inno Setup Windows installer (`installer/tooly.iss`, `-BuildInstaller` packaging flag, and `*-setup.exe` release artifact) in favor of the standalone portable executable (`tooly-vX.Y.Z-x86_64.exe`), 4-entry portable ZIP (`tooly-vX.Y.Z-x86_64-portable.zip`), and built-in verified self-updater.
 - Removed legacy remote PowerShell script downloader and execution pipeline (`execute_debloat_script`, `launch_win11_debloat`, `ToolyAction::RunDebloatSuite`, `custom_debloat_url`, `DebloatExecutionResult`) in favor of 100% offline native Rust engines.
 
 ## [0.1.0] - 2026-12-26

@@ -29,7 +29,7 @@ body:
         - Tweak (Windows Debloat / Bloat Apps / Services / Browsers)
         - Backup (Profile Backup & Restore)
         - Admin (Accounts / Domain / Defaults)
-        - UI / Packaging / Installer
+        - UI / Packaging / Auto-Update
     validations:
       required: true
 

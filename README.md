@@ -19,7 +19,7 @@ Tooly is a single-binary Windows 10/11 (`x86_64`) administration, remediation, a
 
 ## Highlights
 
-- **Single Portable Executable (`tooly.exe`)**: Zero external runtime dependencies, native Windows 11 Mica backdrop, 7-resolution 3D glassmorphism icon, Per-Monitor V2 DPI awareness, long-path awareness, and UAC `requireAdministrator` manifest.
+- **Single Portable Executable (`tooly.exe`) with Built-In Auto-Update**: Zero external runtime dependencies, native Windows 11 Mica backdrop, 7-resolution 3D glassmorphism icon, Per-Monitor V2 DPI awareness, long-path awareness, UAC `requireAdministrator` manifest, and built-in GitHub Releases auto-check & SHA-256 verified automatic self-update (atomic in-place swap + relaunch, configurable in the `Updates` sheet).
 - **Visual-First 6-Tab Guided Workbench**:
   - **Care**: Live 10-step endpoint diagnostics scanner with real-time progress bar, health score ring, hardware gauges (CPU, RAM, C: free space), and 1-click batch remediation.
   - **Fix**: Dedicated remediation ladders for **Windows** (DISM + SFC, Windows Update reset/policy, WMI, NTP, unified storage cleanup), **Network** (stack reset, SMB sharing, per-adapter IPv4/DNS/MTU), **Printers** (Server/Client/Both fixes, PrintNightmare CVE-2021-1678 posture, spooler repair, port probe), and **Office & Mail** (Word/Excel/PowerPoint quick repairs, M365 WAM reset, Outlook 100 GB expansion, 3-step PST relocation/new-default wizard).
@@ -32,7 +32,7 @@ Tooly is a single-binary Windows 10/11 (`x86_64`) administration, remediation, a
     - **Browser Debloat Wizard (`Options` -> `Start`)**: Native `HKLM` managed policy hardening for **Google Chrome** and **Microsoft Edge** (Telemetry, AI/Copilot, Ads/Sidebar/NTP, Background/Startup Boost, non-destructive `uBlock Origin Lite` merge, standalone UTF-16LE `.reg` export, and 1-click Clear) while strictly preserving Sign-In, Sync, Cookies, Passwords, Site Permissions, SmartScreen, and external corporate policies.
   - **Backup**: Robocopy profile sync, browser bookmarks, certificate export, and SHA-256 manifest verified restore.
   - **Admin**: Local SAM account management, built-in `-500` Administrator activation, Active Directory domain join/disjoin with lockout defense, and enterprise defaults (Chrome, Foxit PDF, uBlock Origin Lite).
-- **Productivity & Observability**: Global Command Palette (`Ctrl+K`), slide-over Activity Log / 1-Click Registry Rollbacks / Hardware Specs sheets, and a pop-out live log window.
+- **Productivity & Observability**: Global Command Palette (`Ctrl+K`), slide-over Updates / Activity Log / 1-Click Registry Rollbacks / Hardware Specs sheets, and a pop-out live log window.
 
 ## Enterprise Safety Architecture
 
@@ -53,10 +53,8 @@ crates/
   tooly-tests/  In-memory test doubles, domain/safety/E2E tests, live sandbox tests, static analysis
 docs/
   assets/       README icon and workbench showcase visuals
-installer/
-  tooly.iss     Inno Setup 6 x64 installer definition
 scripts/
-  package-and-upload.ps1  Manifest stamping, portable ZIP, installer build, and SHA-256 checksums
+  package-and-upload.ps1  Manifest stamping, portable ZIP, standalone EXE, and SHA-256 checksums
 ```
 
 ## Requirements
@@ -64,7 +62,6 @@ scripts/
 - Windows 10 22H2+ or Windows 11 (`x86_64`)
 - Rust `1.101.0+` (`x86_64-pc-windows-msvc`, Edition 2024)
 - Visual Studio Build Tools (MSVC + Windows 10/11 SDK with `mt.exe` for manifest stamping)
-- Optional: Inno Setup 6 (`ISCC.exe`) for building the Windows Setup installer
 
 ## Build & Verification
 
@@ -78,17 +75,17 @@ cargo build --release --locked --target x86_64-pc-windows-msvc -p tooly-app
 
 ## Packaging & Automated Releases
 
-Build a local portable archive or full release bundle (portable ZIP, standalone EXE, Inno Setup installer, and `SHA256SUMS.txt`):
+Build a local portable archive or full portable release bundle (standalone EXE, 4-entry portable ZIP, and `SHA256SUMS.txt`):
 
 ```powershell
 # Portable 4-entry zip only
 .\scripts\package-and-upload.ps1 -SkipUpload
 
-# Full release bundle into dist/
-.\scripts\package-and-upload.ps1 -SkipUpload -ReleaseLayout -BuildInstaller -GenerateChecksums -OutputDir dist
+# Full portable release bundle into dist/
+.\scripts\package-and-upload.ps1 -SkipUpload -ReleaseLayout -GenerateChecksums -OutputDir dist
 ```
 
-Pushing a semantic version tag matching `Cargo.toml` triggers [release.yml](.github/workflows/release.yml), which runs the full verification gate, builds all x64 distribution artifacts, generates SLSA build provenance attestations, and publishes the GitHub Release:
+Pushing a semantic version tag matching `Cargo.toml` triggers [release.yml](.github/workflows/release.yml), which runs the full verification gate, builds all x64 portable distribution artifacts, generates SLSA build provenance attestations, and publishes the GitHub Release (automatically picked up by Tooly's built-in updater):
 
 ```powershell
 git tag v0.2.0

@@ -1,7 +1,7 @@
 use crate::services::AppServices;
 use crate::state::{
     ActiveOperation, AdminDetail, AdminSection, CarePhase, CareReceiptItem, FixDetail, GuidedTab,
-    PreFlightSpec, SheetKind, ToolyAction,
+    PreFlightSpec, SheetKind, ToolyAction, UpdateUiState,
 };
 use crate::theme::{color_danger, color_success, color_warning, pill, subtle_chip, tint_bg};
 use crate::ui::shell::ToolyWorkbench;
@@ -22,8 +22,8 @@ use tooly_core::models::{
     CatalogAppStatus, DomainReachabilityResult, GdiAuditResult, LocalAccountItem, MapiDataFileInfo,
     NetworkAdapterInfo, OfficeC2rInventory, PointAndPrintPolicyAuditResult, PointAndPrintPreset,
     PrinterInfo, PrinterPortDiagnosticResult, SpoolerServiceStatus, StorageCleanupEstimate,
-    TweakEnvironmentScan, UserProfileMap, WindowsDebloatReceipt, WingetInstalledApp, WingetPackage,
-    WingetStatus, WingetUpdateItem,
+    TweakEnvironmentScan, UpdateCheckResult, UpdateReleaseInfo, UserProfileMap,
+    WindowsDebloatReceipt, WingetInstalledApp, WingetPackage, WingetStatus, WingetUpdateItem,
 };
 use tooly_core::utilities::formatters::format_bytes;
 use zeroize::Zeroizing;
@@ -628,6 +628,9 @@ struct ActionOutcome {
     applied_printer_codes: Vec<String>,
     close_pst_wizard: bool,
     close_admin_detail: bool,
+    update_check: Option<UpdateCheckResult>,
+    update_state: Option<UpdateUiState>,
+    exit_for_relaunch: bool,
 }
 
 impl ActionOutcome {
@@ -746,6 +749,25 @@ pub fn execute_confirmed_action(
             view.run_startup_triage(cx);
             return;
         }
+        ToolyAction::CheckForAppUpdate { manual } => {
+            view.trigger_update_check(manual, window, cx);
+            return;
+        }
+        ToolyAction::OpenUpdateReleasePage => {
+            if let Some(url) = view
+                .data
+                .last_update_check
+                .as_ref()
+                .and_then(|c| c.release.as_ref())
+                .map(|r| r.html_url.clone())
+                .filter(|u| !u.is_empty())
+                && let Err(err) = view.services.updater.open_release_page(&url)
+            {
+                view.services.logger.error("Updater", err.to_string());
+                window.push_notification(Notification::error(err.to_string()), cx);
+            }
+            return;
+        }
         _ => {}
     }
 
@@ -767,6 +789,10 @@ pub fn execute_confirmed_action(
     }
 
     let op_name = action_display_name(&action);
+    if matches!(action, ToolyAction::InstallAppUpdate) {
+        view.data.update_state = UpdateUiState::Updating;
+        view.data.pending_auto_update = false;
+    }
     view.services
         .logger
         .info("Action", format!("Starting: {op_name}"));
@@ -781,14 +807,27 @@ pub fn execute_confirmed_action(
     let services = Arc::clone(&view.services);
     let backup_default_dir = view.inputs.backup_dest_dir.read(cx).value().to_string();
     let temp_age = view.data.temp_age_hours;
+    let cached_release = view
+        .data
+        .last_update_check
+        .as_ref()
+        .filter(|c| c.update_available)
+        .and_then(|c| c.release.clone());
 
     let (tx, rx) = tokio::sync::oneshot::channel::<ActionOutcome>();
     let rt = services.rt.clone();
     let ct_worker = cancel_token;
 
     rt.spawn(async move {
-        let outcome =
-            run_action_on_tokio(services, action, backup_default_dir, temp_age, ct_worker).await;
+        let outcome = run_action_on_tokio(
+            services,
+            action,
+            backup_default_dir,
+            temp_age,
+            cached_release,
+            ct_worker,
+        )
+        .await;
         let _ = tx.send(outcome);
     });
 
@@ -815,6 +854,22 @@ pub fn execute_confirmed_action(
                 Notification::error(outcome.message.clone())
             };
             window.push_notification(notif, cx);
+            if outcome.exit_for_relaunch {
+                view.services
+                    .logger
+                    .info("Updater", "Exiting current process for relaunched update.");
+                cx.quit();
+                return;
+            }
+            if view.data.pending_auto_update
+                && view.data.update_settings.auto_update
+                && !view.data.auto_update_attempted
+            {
+                view.data.pending_auto_update = false;
+                view.data.auto_update_attempted = true;
+                view.execute_confirmed(ToolyAction::InstallAppUpdate, window, cx);
+                return;
+            }
             if outcome.refresh_triage {
                 view.run_startup_triage(cx);
             }
@@ -886,6 +941,7 @@ fn execute_care_batch(
                 act,
                 backup_default_dir.clone(),
                 temp_age,
+                None,
                 ct_worker.clone(),
             )
             .await;
@@ -936,6 +992,15 @@ fn execute_care_batch(
                             Notification::warning(summary)
                         };
                         window.push_notification(notif, cx);
+                        if view.data.pending_auto_update
+                            && view.data.update_settings.auto_update
+                            && !view.data.auto_update_attempted
+                        {
+                            view.data.pending_auto_update = false;
+                            view.data.auto_update_attempted = true;
+                            view.execute_confirmed(ToolyAction::InstallAppUpdate, window, cx);
+                            return;
+                        }
                         view.run_startup_triage(cx);
                         cx.notify();
                     }
@@ -1028,6 +1093,12 @@ fn apply_outcome_to_view(view: &mut ToolyWorkbench, outcome: &ActionOutcome) {
     if outcome.close_admin_detail && outcome.ok {
         view.data.admin_detail = AdminDetail::None;
     }
+    if let Some(ref check) = outcome.update_check {
+        view.data.last_update_check = Some(check.clone());
+    }
+    if let Some(ref st) = outcome.update_state {
+        view.data.update_state = st.clone();
+    }
 }
 
 async fn refresh_catalog_bundle(
@@ -1057,6 +1128,7 @@ fn run_action_on_tokio(
     action: ToolyAction,
     default_backup_dir: String,
     temp_age_hours: i64,
+    cached_release: Option<UpdateReleaseInfo>,
     ct: CancellationToken,
 ) -> Pin<Box<dyn Future<Output = ActionOutcome> + Send>> {
     Box::pin(async move {
@@ -2417,6 +2489,73 @@ fn run_action_on_tokio(
                 }
             }
 
+            // ---- Self-Updater ----
+            ToolyAction::InstallAppUpdate => {
+                let mut check_for_outcome = None;
+                let release = match cached_release {
+                    Some(rel) => rel,
+                    None => match svc.updater.check_for_updates(&ct).await {
+                        Ok(check) => {
+                            let avail = check.update_available;
+                            let summary = check.summary.clone();
+                            let rel_opt = check.release.clone();
+                            check_for_outcome = Some(check);
+                            if !avail {
+                                let mut out = ActionOutcome::done(true, summary);
+                                out.update_check = check_for_outcome;
+                                out.update_state = Some(UpdateUiState::UpToDate);
+                                return out;
+                            }
+                            match rel_opt {
+                                Some(rel) => rel,
+                                None => {
+                                    let msg =
+                                        "Latest release has no downloadable binary.".to_string();
+                                    let mut out = ActionOutcome::done(false, msg.clone());
+                                    out.update_check = check_for_outcome;
+                                    out.update_state = Some(UpdateUiState::Error(msg));
+                                    return out;
+                                }
+                            }
+                        }
+                        Err(tooly_core::ToolyError::Cancelled) => {
+                            let mut out = ActionOutcome::done(false, "Update cancelled.");
+                            out.update_state = Some(UpdateUiState::Idle);
+                            return out;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let mut out = ActionOutcome::done(false, msg.clone());
+                            out.update_state = Some(UpdateUiState::Error(msg));
+                            return out;
+                        }
+                    },
+                };
+
+                match svc.updater.apply_update(&release, true, &ct).await {
+                    Ok(res) => {
+                        let mut out = ActionOutcome::done(true, res.message);
+                        out.update_check = check_for_outcome;
+                        out.update_state = Some(UpdateUiState::UpToDate);
+                        out.exit_for_relaunch = res.relaunched;
+                        out
+                    }
+                    Err(tooly_core::ToolyError::Cancelled) => {
+                        let mut out = ActionOutcome::done(false, "Update cancelled.");
+                        out.update_check = check_for_outcome;
+                        out.update_state = Some(UpdateUiState::Available);
+                        out
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let mut out = ActionOutcome::done(false, msg.clone());
+                        out.update_check = check_for_outcome;
+                        out.update_state = Some(UpdateUiState::Error(msg));
+                        out
+                    }
+                }
+            }
+
             _ => ActionOutcome::done(true, "Done"),
         }
     })
@@ -2626,6 +2765,9 @@ fn action_display_name(action: &ToolyAction) -> String {
         ToolyAction::ValidateBackupManifest { .. } => "Validate Manifest".into(),
         ToolyAction::RestoreProfileData { .. } => "Restore Profile".into(),
         ToolyAction::RollbackRegistryRecord(_) => "Registry Rollback".into(),
+        ToolyAction::CheckForAppUpdate { .. } => "Check for Updates".into(),
+        ToolyAction::InstallAppUpdate => "Update Tooly".into(),
+        ToolyAction::OpenUpdateReleasePage => "Open Release Page".into(),
         _ => "Operation".into(),
     }
 }

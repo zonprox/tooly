@@ -18,6 +18,8 @@ use gpui_kit::{
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tooly_core::models::POST_UPDATE_FLAG;
 use tooly_core::safety::{ElevationGuard, StartupElevationDecision};
 use tooly_core::traits::{ActivityLogger, ElevationService};
 use tooly_win::{FileActivityLogger, WinElevationService};
@@ -84,6 +86,9 @@ fn main() {
         }
     }
 
+    let updated_relaunch = raw_args.iter().any(|arg| arg == POST_UPDATE_FLAG);
+    spawn_stale_update_cleanup(Arc::clone(&logger_dyn));
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("tooly-worker")
@@ -129,9 +134,45 @@ fn main() {
             gpui_kit::open_window(options, cx, move |window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
                 tooly_win::sync_thread_windows_dark_mode(Theme::global(cx).is_dark());
-                cx.new(|cx| ToolyWorkbench::new(svc, window, cx))
+                cx.new(|cx| ToolyWorkbench::new(svc, updated_relaunch, window, cx))
             })
             .detach_and_log_err(cx);
+        });
+}
+
+fn spawn_stale_update_cleanup(logger: Arc<dyn ActivityLogger>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let base = exe.to_string_lossy().into_owned();
+    let targets = [format!("{base}.old"), format!("{base}.new")];
+    if !targets.iter().any(|p| std::path::Path::new(p).exists()) {
+        return;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("tooly-update-cleanup".into())
+        .spawn(move || {
+            for _ in 0..25 {
+                let mut remaining = false;
+                for path in &targets {
+                    let p = std::path::Path::new(path);
+                    if p.exists() {
+                        if std::fs::remove_file(p).is_ok() {
+                            logger.info(
+                                "Updater",
+                                format!("Cleaned stale update artifact '{path}'."),
+                            );
+                        } else {
+                            remaining = true;
+                        }
+                    }
+                }
+                if !remaining {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
         });
 }
 

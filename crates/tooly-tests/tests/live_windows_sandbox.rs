@@ -9,9 +9,10 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use tooly_core::ToolyError;
 use tooly_core::domains::tuning::{TuningService, is_protected_appx};
+use tooly_core::domains::updater::SelfUpdateService;
 use tooly_core::models::{
-    BrowserDebloatPlan, BrowserOptionId, BrowserSelection, LogLevel, SupportedBrowser,
-    TweakApplyState, WindowsDebloatPlan,
+    BrowserDebloatPlan, BrowserOptionId, BrowserSelection, LogLevel, POST_UPDATE_FLAG,
+    SupportedBrowser, TOOLY_LATEST_RELEASE_API_URL, TweakApplyState, WindowsDebloatPlan,
 };
 use tooly_core::safety::{
     AtomicRegistryService, ProcessLockGuard, RegistryBackupTarget, ResourceGuard,
@@ -497,4 +498,91 @@ async fn live_windows_tweak_scan_apply_rollback_and_zero_residue() {
     } else {
         println!("[LIVE HKLM BROWSER POLICY] Skipped HKLM write (process is not elevated)");
     }
+}
+
+#[tokio::test]
+#[ignore = "live-windows"]
+async fn live_windows_self_updater_atomic_swap_and_zero_residue() {
+    use sha2::{Digest, Sha256};
+    use tooly_tests::doubles::{FakeNetwork, FakeProcessRunner};
+
+    let fs = Arc::new(WinFileSystemService::new());
+    let net = Arc::new(FakeNetwork::new(Some(fs.clone())));
+    let runner = Arc::new(FakeProcessRunner::new());
+    let rg = Arc::new(ResourceGuard::new(fs.clone(), None));
+    let tmp = TempDir::new().unwrap();
+
+    let exe_path = tmp.path().join("tooly.exe");
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    let settings_str = tmp
+        .path()
+        .join("updater.json")
+        .to_string_lossy()
+        .into_owned();
+
+    let old_bytes = b"MZ_LIVE_OLD_BINARY_020";
+    let new_bytes = b"MZ_LIVE_NEW_BINARY_030_SHA256_VERIFIED";
+    let new_sha = hex::encode_upper(Sha256::digest(new_bytes));
+    fs.write_bytes(&exe_str, old_bytes).unwrap();
+
+    let exe_url =
+        "https://github.com/zonprox/tooly/releases/download/v0.3.0/tooly-v0.3.0-x86_64.exe";
+    let sums_url = "https://github.com/zonprox/tooly/releases/download/v0.3.0/SHA256SUMS.txt";
+    let release_json = format!(
+        r#"{{
+            "tag_name": "v0.3.0",
+            "name": "Tooly v0.3.0",
+            "html_url": "https://github.com/zonprox/tooly/releases/tag/v0.3.0",
+            "assets": [
+                {{
+                    "name": "tooly-v0.3.0-x86_64.exe",
+                    "browser_download_url": "{exe_url}",
+                    "size": {}
+                }},
+                {{
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "{sums_url}",
+                    "size": 128
+                }}
+            ]
+        }}"#,
+        new_bytes.len()
+    );
+    net.set_download_payload(TOOLY_LATEST_RELEASE_API_URL, release_json.into_bytes());
+    net.set_download_payload(exe_url, new_bytes.to_vec());
+    net.set_download_payload(
+        sums_url,
+        format!(
+            "{}  tooly-v0.3.0-x86_64.exe\n",
+            new_sha.to_ascii_lowercase()
+        )
+        .into_bytes(),
+    );
+
+    let updater = SelfUpdateService::new(net, fs.clone(), runner.clone(), rg, None).with_overrides(
+        "0.2.0",
+        TOOLY_LATEST_RELEASE_API_URL,
+        Some(exe_str.clone()),
+        Some(settings_str.clone()),
+    );
+    let ct = CancellationToken::new();
+
+    let check = updater.check_for_updates(&ct).await.unwrap();
+    assert!(check.update_available);
+    let rel = check.release.unwrap();
+
+    let applied = updater.apply_update(&rel, true, &ct).await.unwrap();
+    assert!(applied.relaunched);
+    assert_eq!(applied.verified_sha256, new_sha);
+    assert_eq!(std::fs::read(&exe_path).unwrap(), new_bytes);
+    assert_eq!(std::fs::read(format!("{exe_str}.old")).unwrap(), old_bytes);
+    assert!(!std::path::Path::new(&format!("{exe_str}.new")).exists());
+    assert_eq!(
+        runner.started_processes(),
+        vec![(exe_str.clone(), Some(POST_UPDATE_FLAG.to_string()))]
+    );
+
+    assert_eq!(updater.cleanup_stale_update_artifacts(), 1);
+    assert!(!std::path::Path::new(&format!("{exe_str}.old")).exists());
+    println!("[LIVE SELF-UPDATER] SHA-256 verified atomic swap, relaunch & cleanup OK");
 }
